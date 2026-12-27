@@ -1,4 +1,4 @@
-﻿param()
+﻿param([switch]$AllowRemoteUpgrade)
 $ErrorActionPreference='Stop'
 $root=Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'Guardian'
 $svc='GuardianFRP'
@@ -26,7 +26,7 @@ try{
  Ensure ([Environment]::Is64BitOperatingSystem) 'Windows x64'
  $existing=Get-CimInstance Win32_Service -Filter "Name='GuardianFRP'"
  if($existing){
-  Update-Guardian $existing "$PSScriptRoot\dist"
+  Update-Guardian $existing "$PSScriptRoot\dist" -AllowRemoteUpgrade:$AllowRemoteUpgrade
   Note "UPDATE SUCCESS"
   exit 0
  }

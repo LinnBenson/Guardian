@@ -182,3 +182,6 @@ header .modeTag:empty{display:none}
 .wifiRow.priority small{white-space:nowrap}
 @media(max-height:640px){.wifiRow.priority{min-height:49px}}
 .linkState{font-size:12px;margin-left:4px;white-space:nowrap;color:#60779f}
+
+section button:is(.node,[data-a^="pref"]):hover:not(.selected){background:#edf2fc;color:#33496a}
+section button:is(.node,[data-a^="pref"]).selected{background:white;color:var(--blue);box-shadow:inset 3px 0 #4264ff,inset 0 0 0 1px #c6d3ff,0 3px 8px #32479a0d}

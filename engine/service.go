@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -44,13 +47,44 @@ func record(name, msg string, warn bool) {
 }
 
 type request struct {
-	Op      string `json:"op"`
-	Data    Config `json:"data"`
-	Name    string `json:"name"`
-	Minutes int    `json:"minutes"`
+	Confirmation string `json:"confirmation"`
+	Op           string `json:"op"`
+	Data         Config `json:"data"`
+	Name         string `json:"name"`
+	Minutes      int    `json:"minutes"`
 }
 
-func snapshot() any {
+type remoteWarning struct {
+	token string
+	key   [32]byte
+	until time.Time
+	nodes []string
+}
+
+func (w *remoteWarning) Error() string { return "远程会话可能中断，请确认后继续" }
+
+// Serialized by the service lock. Bind consent to one revision and operation.
+var pendingWarning *remoteWarning
+
+func confirmRemote(r request, affected []string) error {
+	sort.Strings(affected)
+	token := r.Confirmation
+	r.Confirmation = ""
+	body, err := json.Marshal([]any{cfg.Rev, r, affected})
+	if err != nil {
+		return err
+	}
+	key := sha256.Sum256(body)
+	w := pendingWarning
+	if w != nil && token == w.token && key == w.key && time.Now().Before(w.until) {
+		pendingWarning = nil
+		return nil
+	}
+	pendingWarning = &remoteWarning{rand.Text(), key, time.Now().Add(2 * time.Minute), affected}
+	return pendingWarning
+}
+
+func snapshot() map[string]any {
 	c := cfg
 	c.Nodes = append([]Node{}, cfg.Nodes...)
 	for i := range c.Nodes {
@@ -138,14 +172,17 @@ func apply(r request) error {
 		go telegram(cfg, "Guardian 测试通知")
 		return nil
 	case "retry":
-		if remoteSession() {
-			return errors.New("存在活动远程会话，请稍后再试")
-		}
 		if workers[r.Name] == nil {
 			return errors.New("请先启用节点")
 		}
+		if remoteSession() {
+			if err := confirmRemote(r, []string{r.Name}); err != nil {
+				return err
+			}
+		}
 		stopWorker(r.Name)
 		reconcile()
+		watchChange(r.Name, nil)
 		reviewLater("node/"+r.Name, r.Name, 25*time.Second)
 		record(r.Name, "已请求重新连接", false)
 		signal()
@@ -211,6 +248,7 @@ func apply(r request) error {
 			return e
 		}
 		if remoteSession() && (!reflect.DeepEqual(c.Nodes, cfg.Nodes) || c.Stopped != cfg.Stopped) {
+			var affected []string
 			for name, w := range workers {
 				found := false
 				for _, n := range c.Nodes {
@@ -219,7 +257,13 @@ func apply(r request) error {
 					}
 				}
 				if !found {
-					return errors.New("当前有远程会话，已阻止中断现有节点")
+					affected = append(affected, name)
+				}
+			}
+			if len(affected) > 0 {
+				r.Data = c
+				if err := confirmRemote(r, affected); err != nil {
+					return err
 				}
 			}
 		}
@@ -233,9 +277,27 @@ func apply(r request) error {
 		if e := c.save(); e != nil {
 			return e
 		}
+		previous := map[string]*Node{}
+		for _, n := range c.Nodes {
+			if c.Stopped || n.Paused {
+				continue
+			}
+			w := workers[n.Name]
+			if w != nil && w.key == string(n.config()) {
+				continue
+			}
+			previous[n.Name] = nil
+			if w != nil && w.state().Connected && stats[n.Name].RDP && safeFallback(old[n.Name], n) {
+				prior := old[n.Name]
+				previous[n.Name] = &prior
+			}
+		}
 		cfg = c
 		requestLinks()
 		reconcile()
+		for name, prior := range previous {
+			watchChange(name, prior)
+		}
 		portSignal(false)
 		record("设置", "配置已保存并应用", false)
 		signal()
@@ -260,8 +322,13 @@ func handle(c net.Conn) {
 	var response any
 	if e := apply(r); e != nil {
 		response = map[string]string{"error": e.Error()}
+		if w, ok := e.(*remoteWarning); ok {
+			response = map[string]any{"error": w.Error(), "confirmation": w.token, "affected": w.nodes}
+		}
 	} else {
-		response = snapshot()
+		result := snapshot()
+		result["replyTo"] = r.Op
+		response = result
 	}
 	// Serialize shared maps while protected, but never hold the supervisor lock during pipe I/O.
 	body, err := json.Marshal(response)

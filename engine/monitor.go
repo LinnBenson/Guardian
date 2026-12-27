@@ -605,11 +605,15 @@ func measure() {
 	if !maint && c.Heal.Forward {
 		syncForwards()
 	}
+	if reviewChanges(sample, h, maint, started) {
+		signal()
+		return
+	}
 	if !maint && !h.Warming && h.Online && (timers.DownSince == 0 && (timers.LinkSince == 0 || now-timers.LinkSince >= 30)) && !h.Session && c.Opts[6] == true {
 		for _, n := range c.Nodes {
 			k := n.Name
 			v, ok := sample[k]
-			if !ok || failures[k] < threshold || v.RDP || strings.Contains(v.Issue, "认证") || v.PID == 0 && c.Opts[7] != true {
+			if !ok || changes[k] != nil || failures[k] < threshold || v.RDP || strings.Contains(v.Issue, "认证") || v.PID == 0 && c.Opts[7] != true {
 				continue
 			}
 			if !h.RDP && v.Connected && len(v.RDPChecks) > 0 {

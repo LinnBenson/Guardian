@@ -50,7 +50,7 @@ function Copy-GuardianFile($from,$to){
  if((Get-FileHash -LiteralPath $from).Hash -ne (Get-FileHash -LiteralPath $to).Hash){throw 'CHECK file integrity'}
 }
 
-function Update-Guardian($service,$source){
+function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
  if($service.PathName -notmatch '^"?([A-Za-z]:\\[^"]+\\Guardian\.Engine\.exe)"?$'){throw 'CHECK service path'}
  $bin=[IO.Path]::GetFullPath($Matches[1])
  $dir=Split-Path -Parent $bin
@@ -66,7 +66,7 @@ function Update-Guardian($service,$source){
  if([version](Get-Item -LiteralPath $ui).VersionInfo.FileVersion -gt [version](Get-Item -LiteralPath "$source\Guardian.exe").VersionInfo.FileVersion){throw 'CHECK downgrade'}
  if($service.State -ne 'Running'){throw 'CHECK start Guardian before updating'}
  $before=Read-GuardianStatus $bin
- if(!$before.health.Checked -or ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-$before.health.Checked -gt 180) -or $before.health.Session -or $before.maintenance -or !$before.mirror -or $before.switching){throw 'CHECK active session, maintenance or configuration'}
+ if(!$before.health.Checked -or ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-$before.health.Checked -gt 180) -or ($before.health.Session -and !$AllowRemoteUpgrade) -or $before.maintenance -or !$before.mirror -or $before.switching){throw 'CHECK active session, maintenance or configuration'}
  $enabled=@()
  $apps=@(Get-Process -Name Guardian -ErrorAction SilentlyContinue|Where-Object {$_.Path -eq $ui})
  $saved=@()
@@ -85,7 +85,7 @@ function Update-Guardian($service,$source){
    }
   }
   $before=Read-GuardianStatus $bin
-  if(!$before.health.Checked -or $before.health.Session -or $before.maintenance -or $before.switching){throw 'CHECK recovery busy'}
+  if(!$before.health.Checked -or ($before.health.Session -and !$AllowRemoteUpgrade) -or $before.maintenance -or $before.switching){throw 'CHECK recovery busy'}
   $apps|Stop-Process -Force
   Start-Sleep -Milliseconds 650
   Stop-Service -Name GuardianFRP

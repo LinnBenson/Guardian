@@ -56,10 +56,35 @@ function tunnelStatus(n,r){
 const problem=(m,r)=>tunnelStatus(m,r)[0]==='pending'
 const ruleUp=(n,r)=>tunnelStatus(n,r)[0]==='ok'
 function toast(t){$('aside').textContent=t;clearTimeout(toastTimer);toastTimer=setTimeout(()=>$('aside').textContent='',3600)}
+let pendingEdit, originalConfig, draft
 function rpc(op,extra={}){
  if(!host)return
- if(op==='put'){waiting=true;root.inert=true}
+ if(op==='put'||op==='retry'){
+  waiting=true;root.inert=true
+  pendingEdit={op,extra:structuredClone(extra),restore:draft}
+ }
  host.postMessage('rpc:'+JSON.stringify({op,...extra}))
+}
+function remoteWarning(v){
+ const edit=pendingEdit
+ const warning=document.createElement('dialog')
+ warning.innerHTML='<form><h3>远程连接可能中断</h3><p>受影响的节点：'+esc(v.affected.join('、'))+'</p><p>这些节点上的所有隧道都可能断开。如果你正通过其中一个节点连接，请先确认有其他可用入口。</p><p>启用中的节点会自动重连并复检。主动暂停或停止的节点将保持停用。</p><div class="end"><button type="button" class="outline" autofocus>取消</button><button type="button" class="primary">仍然执行</button></div></form>'
+ document.body.append(warning)
+ const [cancel,proceed]=warning.querySelectorAll('button')
+ cancel.onclick=()=>warning.close()
+ proceed.onclick=()=>warning.close('apply')
+ warning.onclose=()=>{
+  warning.remove()
+  if(pendingEdit!==edit)return
+  if(warning.returnValue==='apply'){
+   host.postMessage('rpc:'+JSON.stringify({op:edit.op,...edit.extra,confirmation:v.confirmation}))
+   return
+  }
+  pendingEdit=null;waiting=false;root.inert=false
+  update({...live,config:structuredClone(originalConfig)})
+  edit.restore?.()
+ }
+ warning.showModal()
 }
 function payload(){
  const {nodes,opts,heal,forwards,rev,bot,chat,pulse,stopped,wifi}=data
@@ -71,16 +96,24 @@ function save(){
  if(JSON.stringify(next)!==signature)rpc('put',{data:next})
 }
 function log(){}
+// A poll must never replace the control between pointerdown and click.
+const pressed=new Set()
+document.addEventListener('pointerdown',e=>pressed.add(e.pointerId),true)
+for(const type of ['pointerup','pointercancel'])document.addEventListener(type,e=>pressed.delete(e.pointerId),true)
+window.addEventListener('blur',()=>pressed.clear())
 function update(v){
  if(!v||typeof v!=='object')return
+ if(v.replyTo==='get'&&(pressed.size||pendingEdit))return
  if(v.portProxy){
  sysBusy=false;sysError=v.error||''
  if(v.error)toast(v.error)
  else{sysRules=v.rules;if(v.changed){rpc('ports');toast('Windows 规则已回读确认');setTimeout(()=>nativePort(),1300)}}
- if(tab===2&&systemMode&&!dlg.open){let scroll=$('.scroll')?.scrollTop||0;render();$('.scroll').scrollTop=scroll}
+ if(tab===2&&systemMode&&!dlg.open&&!pressed.size){let scroll=$('.scroll')?.scrollTop||0;render(true);$('.scroll').scrollTop=scroll}
  return
  }
  if(v.error){
+ if(v.confirmation&&pendingEdit)return remoteWarning(v)
+ pendingEdit=null
  waiting=false;root.inert=false
  if(v.offline){connected=false;root.innerHTML='<div class="empty">后台服务未连接，正在重试…</div>';if(dlg.open)dlg.close()}
  else{toast(v.error);rpc('get')}
@@ -88,7 +121,9 @@ function update(v){
  }
  if(!v.config||order.busy())return
  if(connected&&!waiting&&(dlg.open||$('.menu')||document.activeElement?.matches('input,select')))return
- if(waiting&&data&&v.config.rev===data.rev)return
+ if(waiting&&pendingEdit&&v.replyTo!==pendingEdit.op)return
+ const polling=connected&&!waiting&&v.replyTo==='get'&&data.rev===v.config.rev
+ pendingEdit=null;originalConfig=structuredClone(v.config)
  waiting=false;root.inert=false;connected=true
  let restore=order.remember(),find=data?.find
  live=v;data=v.config;if(data.heal.windows&&data.heal.wsl&&Object.keys(live.ports||{}).length)host.postMessage("discover");data.logs=v.logs||[];data.find=find
@@ -98,7 +133,7 @@ function update(v){
  host.postMessage(data.opts[3]?'tray':'windowClose')
  host.postMessage(!data.opts[1]?'autoOff':data.opts[2]?'autoHide':'autoShow')
  host.postMessage(data.opts[4]?'remember':'forget')
- render();restore()
+ render(polling);restore()
 }
 function desktop(){
  const h=live.health
@@ -114,9 +149,27 @@ function credentials(){
 const search=()=>'<label class="search">'+icon(Search,16)+'<input id="search" type="search" aria-label="搜索" placeholder="搜索" value="'+esc(query)+'"></label>'
 
 const nav=['节点','全部隧道','本机端口转发','自愈中心','连接日志','设置']
-function render(){
+// Preserve focus, pointer targets and animations on periodic status updates.
+function patchStatus(parent,next){
+ const old=[...parent.childNodes]
+ const fresh=[...next.childNodes]
+ for(let i=0;i<Math.max(old.length,fresh.length);i++){
+  const a=old[i],b=fresh[i]
+  if(!a){parent.append(b);continue}
+  if(!b){a.remove();continue}
+  if(a.isEqualNode(b))continue
+  if(a.nodeName!==b.nodeName||a.nodeType!==1||a.dataset?.a!==b.dataset?.a||a.matches('svg,select,input')){
+   a.replaceWith(b);continue
+  }
+  for(const key of a.getAttributeNames())if(!b.hasAttribute(key))a.removeAttribute(key)
+  for(const attr of b.attributes)if(a.getAttribute(attr.name)!==attr.value)a.setAttribute(attr.name,attr.value)
+  patchStatus(a,b)
+ }
+}
+function render(polling=false){
  let online=nodes().filter(active),count=ns=>ns.reduce((s,n)=>s+n.rules.length,0)
- root.innerHTML='<header><img src="icon.png"><b>Guardian</b><small class="adminTag">管理员</small><small class="modeTag">'+(data.stopped?'FRP 已停用':data.until?'维护模式':'')+'</small><div class="push"></div>'+btn('min',Minus,'最小化')+btn('max',Square,'最大化或还原')+btn('close',X,'关闭窗口')+'</header><div class="workspace"><nav>'+[Server,ArrowRightLeft,Cable,ShieldCheck,ScrollText,Settings].map((i,k)=>btn('nav'+k,i,nav[k],'',k===tab?'chosen':'')).join('')+'</nav>'+[home,all,forwards,healing,logs,settings][tab]()+'</div><footer>'+icon(ShieldCheck,16)+(data.stopped?'已停止 ':data.until?'维护中 ':'服务运行中 ')+icon(Server,15)+online.length+' / '+nodes().length+icon(ArrowRightLeft,15)+online.reduce((total,n)=>total+n.rules.filter(r=>ruleUp(n,r)).length,0)+' / '+count(nodes())+'<div class="push"></div>'+btn('power',Power,data.stopped?'启动 FRP':'停止 FRP',data.stopped?'启动 FRP':'停止 FRP')+btn('maint',Clock,'维护模式',data.until?'恢复守护':'维护')+icon(Clock,14)+'<time>'+clock()+'</time>'+btn('notify',Bell,'通知设置')+'</footer>'
+ const markup='<header><img src="icon.png"><b>Guardian</b><small class="adminTag">管理员</small><small class="modeTag">'+(data.stopped?'FRP 已停用':data.until?'维护模式':'')+'</small><div class="push"></div>'+btn('min',Minus,'最小化')+btn('max',Square,'最大化或还原')+btn('close',X,'关闭窗口')+'</header><div class="workspace"><nav>'+[Server,ArrowRightLeft,Cable,ShieldCheck,ScrollText,Settings].map((i,k)=>btn('nav'+k,i,nav[k],'',k===tab?'chosen':'')).join('')+'</nav>'+[home,all,forwards,healing,logs,settings][tab]()+'</div><footer>'+icon(ShieldCheck,16)+(data.stopped?'已停止 ':data.until?'维护中 ':'服务运行中 ')+icon(Server,15)+online.length+' / '+nodes().length+icon(ArrowRightLeft,15)+online.reduce((total,n)=>total+n.rules.filter(r=>ruleUp(n,r)).length,0)+' / '+count(nodes())+'<div class="push"></div>'+btn('power',Power,data.stopped?'启动 FRP':'停止 FRP',data.stopped?'启动 FRP':'停止 FRP')+btn('maint',Clock,'维护模式',data.until?'恢复守护':'维护')+icon(Clock,14)+'<time>'+clock()+'</time>'+btn('notify',Bell,'通知设置')+'</footer>'
+ if(polling===true){const t=document.createElement('template');t.innerHTML=markup;patchStatus(root,t.content)}else root.innerHTML=markup
  $('header').onmousedown=e=>{if(!e.target.closest('button')&&e.button===0)host?.postMessage('drag')}
  $('header').ondblclick=e=>{if(!e.target.closest('button'))host?.postMessage('max')}
  applyFilter()
@@ -145,11 +198,11 @@ function logs(){return '<article><div class="head"><h2>连接日志</h2><div cla
 const prefs=['常规','连接恢复','通知','Wi-Fi 信息','关于'],items=['开机启动 frpc','登录后显示托盘图标','启动时最小化','关闭窗口时收至托盘','记住窗口尺寸','日志保留','断线自动重连','frpc 异常退出后重启','隧道健康检查','检测间隔','全部远程入口失联后重启电脑','持续断网后重启电脑','Telegram 通知','节点离线','连接恢复','电脑重启']
 function settings(){return '<section><h3>设置</h3>'+prefs.map((s,k)=>k===1?"":btn('pref'+k,[SlidersHorizontal,RefreshCw,Bell,Wifi,Info][k],s,s,group===k?'selected':'')).join('')+'</section><article><div class="head"><h2>'+prefs[group]+'</h2><div class="push"></div>'+(group===4?'':'<small>自动保存</small>')+'</div><div class="scroll">'+(group===4?about():group===3?wifiPanel(data,live,btn,esc,option):'')+items.map((s,i)=>{if(i===0||Math.floor(i/6)!==group)return '';let v=data.opts[i];return '<div class="option"><b class="tile c'+i%3+'">'+icon([Power,Box,Minus,X,Monitor,History,RefreshCw,RotateCcw,Activity,Clock,CloudOff,Globe,Bell,TriangleAlert,CheckCircle2,Power][i])+'</b>'+s+'<div class="push"></div>'+(typeof v==='boolean'?'<button role="switch" aria-label="'+s+'" aria-checked="'+v+'" data-a="opt'+i+'"></button>':'<select data-opt="'+i+'">'+(i===5?['3 天','7 天','30 天']:i===9?['15 秒','30 秒','60 秒']:['关闭','1 小时','2 小时','6 小时','24 小时']).map(o=>'<option '+(o===v?'selected':'')+'>'+o+'</option>').join('')+'</select>')+'</div>'+(i===12?'<div class="option">'+btn('credentials',Pencil,'配置','配置令牌与外部监测','outline')+btn('test',Bell,'测试','发送测试','outline')+'</div>':'')}).join('')+'</div></article>'}
 
-function modal(title,body,fn,label='保存'){
+function modal(title,body,fn,label='保存',restore){
  dlg.innerHTML='<form><h3>'+esc(title)+btn('cancel',X,'取消')+'</h3>'+body+'<output></output><div class="end">'+btn('cancel',X,'取消','取消','outline')+'<button class="primary">'+label+'</button></div></form>'
  dlg.querySelector('form').onsubmit=e=>{e.preventDefault();const values=Object.fromEntries(new FormData(e.target))
  if(values.name!=null&&!/^[\p{L}\p{N}_ .-]{1,48}$/u.test(values.name.trim())){ $('output').textContent='名称请使用文字、数字、空格、点、横线或下划线';return }
- let error=fn(values);if(error){$('output').textContent=error;return}dlg.close();save();render()}
+ let error=fn(values);if(error){$('output').textContent=error;return}dlg.close();draft=restore&&(()=>restore(values));try{save()}finally{draft=null}render()}
  dlg.showModal()
 }
 const input=(s,k,v='',num=false)=>'<label>'+s+'<input required name="'+k+'" value="'+esc(v)+'" '+(num?'type="number" min="1" max="65535"':'maxlength="48" pattern=".*\\S.*"')+'></label>'
@@ -187,6 +240,9 @@ function ruleForm(i,j){let r=nodes()[i]?.rules[j];modal(r?'编辑隧道':'添加
  let obj={name:v.name.trim(),host:v.host,local:+v.local,remote:+v.remote}
  if(r&&i===+v.node)Object.assign(r,obj);else{if(r)nodes()[i].rules.splice(j,1);m.rules.push(obj)}
  selected=+v.node;query='';problemsOnly=false;if(tab===1&&order.currentServer(nodes()))order.resetFilter(m.name);log('已保存隧道 · '+obj.name,m)
+},'保存',values=>{
+ ruleForm(i,j)
+ for(const [key,value] of Object.entries(values))dlg.querySelector('form').elements.namedItem(key).value=value
 })
  if(!r)dlg.querySelector('[name=local]').focus()
 }
@@ -366,7 +422,7 @@ root.innerHTML='<div class="empty">正在连接 Guardian 服务…</div>'
 host?.addEventListener('message',e=>update(e.data))
 rpc('get')
 nativePort()
-setInterval(()=>{if(!waiting&&!dlg.open&&!$('.menu')&&!document.activeElement?.matches('input,select'))rpc('get')},5000)
+setInterval(()=>{if(!pressed.size&&!waiting&&!dlg.open&&!$('.menu')&&!document.activeElement?.matches('input,select'))rpc('get')},5000)
 setInterval(()=>{if($('time'))$('time').textContent=clock()},1000)
 order.setup(nodes,render,toast,keys=>{if(!waiting&&connected){data.wifi=keys;save()}})
 

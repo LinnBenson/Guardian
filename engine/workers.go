@@ -187,6 +187,7 @@ func (w *Worker) run(ctx context.Context, n Node) {
 	}
 }
 func stopWorker(k string) {
+	delete(changes,k)
 	if w := workers[k]; w != nil {
 		w.cancel()
 		select {
