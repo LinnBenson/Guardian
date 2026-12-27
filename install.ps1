@@ -17,17 +17,19 @@ function ImportSettings($obj){
  $proc.StandardInput.BaseStream.Write($bytes,0,$bytes.Length);$proc.StandardInput.Close()
  Ensure ($proc.WaitForExit(30000) -and $proc.ExitCode -eq 0) 'frpc verify'
 }
-function QueryStatus{
- $bytes=& $engine status
- if($LASTEXITCODE -ne 0){return $null}
- return ($bytes|ConvertFrom-Json)
-}
+. "$PSScriptRoot\upgrade.ps1"
+function QueryStatus{try {Read-GuardianStatus $engine}catch{return $null}}
 try{
  [Console]::OutputEncoding=[Text.Encoding]::UTF8
  $Owner=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
  Ensure ($Owner -match '^S-1-(5-21|12-1)-[0-9-]+$') 'owner'
  Ensure ([Environment]::Is64BitOperatingSystem) 'Windows x64'
- Ensure (!(Get-Service $svc -ErrorAction SilentlyContinue)) 'existing installation'
+ $existing=Get-CimInstance Win32_Service -Filter "Name='GuardianFRP'"
+ if($existing){
+  Update-Guardian $existing "$PSScriptRoot\dist"
+  Note "UPDATE SUCCESS"
+  exit 0
+ }
  Ensure (!(Get-ScheduledTask -TaskName $task -ErrorAction SilentlyContinue)) 'existing task'
  if(Test-Path $root){Ensure (((Get-Item $root).Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) 'root'}
  if((Test-Path $root) -and (Get-ChildItem $root -Force)){throw 'CHECK nonempty target'}

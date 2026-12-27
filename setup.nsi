@@ -2,10 +2,10 @@
 !include "x64.nsh"
 !include "MUI2.nsh"
 Name "Guardian"
-VIProductVersion "1.0.0.0"
+VIProductVersion "1.0.1.0"
 VIAddVersionKey "ProductName" "Guardian"
-VIAddVersionKey "ProductVersion" "1.0.0"
-VIAddVersionKey "FileVersion" "1.0.0"
+VIAddVersionKey "ProductVersion" "1.0.1"
+VIAddVersionKey "FileVersion" "1.0.1"
 VIAddVersionKey "FileDescription" "Guardian Installer"
 OutFile "Guardian-Setup-x64.exe"
 RequestExecutionLevel admin
@@ -14,7 +14,7 @@ SetCompressor /SOLID lzma
 ShowInstDetails show
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TEXT "Guardian 已安装。请从开始菜单打开 Guardian，添加 FRP 节点。"
+!define MUI_FINISHPAGE_TEXT "Guardian 1.0.1 已安装。请从开始菜单打开 Guardian。"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_LANGUAGE "SimpChinese"
 Section "Guardian"
@@ -25,6 +25,7 @@ Section "Guardian"
  InitPluginsDir
  SetOutPath "$PLUGINSDIR"
  File "install.ps1"
+ File "upgrade.ps1"
  File "tasks.ps1"
  File "vendor-bin\WebView2Setup.exe"
  SetOutPath "$PLUGINSDIR\dist"
@@ -44,7 +45,7 @@ Section "Guardian"
  DetailPrint "安装后台服务、WebView2 和启动项"
  ExecWait '"$WINDIR\Sysnative\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -WindowStyle Hidden -File "$PLUGINSDIR\install.ps1"' $0
  ${If} $0 != 0
- MessageBox MB_ICONSTOP "安装未完成。请检查是否已有安装、目标目录是否为空，以及 WebView2 是否可用。"
+ MessageBox MB_ICONSTOP "安装或升级未完成。请检查服务、配置和 WebView2，退出维护模式并结束远程会话后重试。"
  Abort
  ${EndIf}
 SectionEnd

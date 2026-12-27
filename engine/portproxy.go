@@ -323,6 +323,7 @@ func watchPorts() {
 				}
 				ws := readWSL()
 				next := map[string]proxyReport{}
+				attempted := map[string]bool{}
 				changed := false
 				for id := range links {
 					if _, ok := rules[id]; !ok {
@@ -354,6 +355,7 @@ func watchPorts() {
 							}
 							if classify(desired, owners, helper, ips).Status != "转发循环" && (!move || !remoteSession()) {
 								last[id] = time.Now()
+								attempted[id] = true
 								if setProxy(r, desired) {
 									if move {
 										record("端口转发", fmt.Sprintf("%s · %d 目标已更新为 %s", link.Name, r.Port, target), false)
@@ -427,7 +429,9 @@ func watchPorts() {
 				reports = next
 				lock.Unlock()
 				for id, s := range next {
-					if prev[id].Status != s.Status {
+					if attempted[id] {
+						record("端口转发", addr(s.Bind, s.Port)+" 修复后复检 · "+s.Status, s.Status != "正常")
+					} else if prev[id].Status != s.Status {
 						record("端口转发", addr(s.Bind, s.Port)+" · "+s.Status, s.Status != "正常")
 					}
 				}

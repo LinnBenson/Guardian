@@ -9,6 +9,8 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
 	"time"
 	"unsafe"
 )
@@ -21,8 +23,14 @@ func maintenanceActive(until, now, boot int64) bool {
 }
 
 func heartbeatStale(pid uint32) bool {
+	if b, err := os.ReadFile("data/beat"); err == nil {
+		var sec int64
+		if _, e := fmt.Sscan(string(b), &sec); e == nil && sec > 0 && sec <= uptimeSeconds() && uptimeSeconds()-sec < 300 {
+			return false
+		}
+	}
 	f, e := os.Stat("data/beat")
-	if e == nil && time.Since(f.ModTime()) < 5*time.Minute {
+	if e == nil && time.Since(f.ModTime()) >= 0 && time.Since(f.ModTime()) < 5*time.Minute {
 		return false
 	}
 	if e != nil && !os.IsNotExist(e) {
@@ -61,7 +69,33 @@ func consecutiveMiss(prev string, pid uint32, now int64) bool {
 	n, _ := fmt.Sscan(prev, &old, &when)
 	return n == 2 && old == pid && now-when >= 120 && now-when <= 600
 }
-func watchdog() error {
+func upgrading() bool {
+	f, e := os.Stat("data/upgrading")
+	return e == nil && time.Since(f.ModTime()) >= 0 && time.Since(f.ModTime()) < 10*time.Minute
+}
+func watchdog() (err error) {
+	if upgrading() {
+		return nil
+	}
+	return supervise()
+}
+func verifyService(s *mgr.Service) error {
+	for i := 0; i < 12; i++ {
+		time.Sleep(time.Second)
+		st, e := s.Query()
+		if e != nil {
+			return e
+		}
+		if st.State == svc.Running {
+			if responds() {
+				return nil
+			}
+			break
+		}
+	}
+	return errors.New("恢复后服务未响应")
+}
+func supervise() (err error) {
 	if e := load(); e != nil {
 		return e
 	}
@@ -87,7 +121,17 @@ func watchdog() error {
 		return e
 	}
 	if st.State == svc.Stopped {
-		return s.Start()
+		defer func() {
+			msg := "已启动停止的后台服务，响应检查通过"
+			if err != nil {
+				msg = "后台启动未完成：" + err.Error()
+			}
+			atomic("data/recovery-result", []byte(msg))
+		}()
+		if err = s.Start(); err != nil {
+			return err
+		}
+		return verifyService(s)
 	}
 	if st.State != svc.Running {
 		return nil
@@ -101,7 +145,7 @@ func watchdog() error {
 		}
 	} else if !stale {
 		b, _ := os.ReadFile(miss)
-		now := time.Now().Unix()
+		now := uptimeSeconds()
 		if !consecutiveMiss(string(b), st.ProcessId, now) {
 			return atomic(miss, []byte(fmt.Sprint(st.ProcessId, " ", now)))
 		}
@@ -132,9 +176,33 @@ func watchdog() error {
 	if atomic("data/rescue", []byte("recovery")) != nil {
 		return errors.New("不能记录恢复状态")
 	}
-	if _, e = s.Control(svc.Stop); e != nil {
+	pid := latest.ProcessId
+	if pid == 0 {
+		return errors.New("未识别服务进程")
+	}
+	proc, e := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, pid)
+	if e != nil {
 		return e
 	}
+	defer windows.CloseHandle(proc)
+	path := make([]uint16, 32768)
+	size := uint32(len(path))
+	self, e := os.Executable()
+	if e != nil || windows.QueryFullProcessImageName(proc, 0, &path[0], &size) != nil || !strings.EqualFold(filepath.Clean(self), windows.UTF16ToString(path)) {
+		return errors.New("服务路径不匹配")
+	}
+	defer func() {
+		msg := "后台恢复后已通过响应检查"
+		if err != nil {
+			msg = "后台恢复未完成：" + err.Error()
+		}
+		atomic("data/recovery-result", []byte(msg))
+	}()
+	control, err := m.OpenService("GuardianFRP")
+	if err != nil {
+		return err
+	}
+	go func() { defer control.Close(); control.Control(svc.Stop) }()
 	for i := 0; i < 25; i++ {
 		time.Sleep(time.Second)
 		st, e = s.Query()
@@ -142,10 +210,55 @@ func watchdog() error {
 			return e
 		}
 		if st.State == svc.Stopped {
-			return s.Start()
+			if e = s.Start(); e != nil {
+				return e
+			}
+			return verifyService(s)
 		}
 	}
-	return errors.New("服务未响应停止请求")
+	// Hold the original process handle to prevent PID reuse during escalation.
+	if e = load(); e != nil {
+		return e
+	}
+	if !cfg.Heal.Watch || maintenanceActive(cfg.Until, time.Now().Unix(), bootID()) || remoteSession() {
+		return errors.New("已暂停恢复")
+	}
+	if upgrading() {
+		return errors.New("正在升级")
+	}
+	if st.State == svc.Running && responds() {
+		return nil
+	}
+	st, e = s.Query()
+	if e != nil {
+		return e
+	}
+	if !sameHungService(pid, st) || remoteSession() {
+		return errors.New("服务状态已改变")
+	}
+	if e = windows.TerminateProcess(proc, 1); e != nil {
+		return e
+	}
+	for i := 0; i < 12; i++ {
+		time.Sleep(time.Second)
+		st, e = s.Query()
+		if e != nil {
+			return e
+		}
+		if st.State == svc.Stopped {
+			if e = s.Start(); e != nil {
+				return e
+			}
+			break
+		}
+		if st.State == svc.Running && st.ProcessId != pid {
+			break
+		}
+	}
+	return verifyService(s)
+}
+func sameHungService(pid uint32, st svc.Status) bool {
+	return pid != 0 && st.ProcessId == pid && (st.State == svc.StopPending || st.State == svc.Running)
 }
 func sleepPolicy() string {
 	lib := windows.NewLazySystemDLL("powrprof.dll")

@@ -21,6 +21,7 @@ import (
 )
 
 type Health struct {
+	Resources                                                   Resources
 	Warming, Pending, Blocked                                   bool
 	Cooldown                                                    int64
 	Sleep                                                       string
@@ -35,12 +36,28 @@ var health Health
 var stats = map[string]State{}
 
 type Timers struct {
-	Internet, Remote, LastBoot int64
-	Blocked                    bool
-	Good                       int
-	Attempts                   map[string]int64
+	Stamp, Uptime                                                   int64
+	Internet, Remote, LastBoot                                      int64
+	Blocked                                                         bool
+	Good                                                            int
+	Stable, LastSample, RemotePause, NetPause, LinkSince, DownSince int64
+	Attempts                                                        map[string]int64
 }
 
+func (t *Timers) resume(now, up int64) {
+	boot := now - up
+	if t.Stamp != 0 && t.Uptime > 0 {
+		drift := now - t.Stamp - (up - t.Uptime)
+		if up < t.Uptime || abs(drift) > 10 {
+			t.Internet, t.Remote, t.NetPause, t.RemotePause = 0, 0, 0, 0
+			t.Attempts = nil
+			if t.LastBoot > 0 && now < t.LastBoot {
+				t.LastBoot = now
+			}
+		}
+	}
+	t.onStart(boot)
+}
 func (t *Timers) onStart(boot int64) {
 	if t.Internet > 0 && t.Internet < boot {
 		t.Internet = 0
@@ -49,6 +66,13 @@ func (t *Timers) onStart(boot int64) {
 		t.Remote = 0
 	}
 	t.Good = 0
+	t.Stable, t.LastSample, t.LinkSince, t.DownSince = 0, 0, 0, 0
+	if t.Remote == 0 {
+		t.RemotePause = 0
+	}
+	if t.Internet == 0 {
+		t.NetPause = 0
+	}
 }
 
 var timers Timers
@@ -66,7 +90,7 @@ func countFailure(key string, now, seconds int64, grace bool) bool {
 
 var first = time.Now()
 
-func bootID() int64 { return time.Now().Add(-windows.DurationSinceBoot()).Unix() }
+func bootID() int64 { return policyNow() - uptimeSeconds() }
 func remoteSession() bool {
 	var a *windows.WTS_SESSION_INFO
 	var n uint32
@@ -93,6 +117,7 @@ func rdpPort() int {
 	return 3389
 }
 func inspectLocal(h *Health) {
+	h.Resources = readResources()
 	h.Sleep = sleepPolicy()
 	h.Port = rdpPort()
 	h.Session = remoteSession()
@@ -182,24 +207,67 @@ func mark(since *int64, now int64, bad bool) {
 		*since = now
 	}
 }
-func (t *Timers) decide(c Config, now int64, online bool, targets, reachable int, session, maintenance bool) bool {
-	mark(&t.Internet, now, !online && !maintenance && !c.Stopped)
-	mark(&t.Remote, now, online && targets > 0 && reachable == 0 && !maintenance && !c.Stopped)
-	if online && (reachable > 0 || targets == 0) && !maintenance && !c.Stopped {
-		t.Good++
-		if t.Good >= 10 {
-			t.Blocked = false
-		}
-	} else {
-		t.Good = 0
+
+// Policy timestamps advance with elapsed time. Wall time is only for presentation.
+func policyNow() int64 { return elapsedClock(first, time.Since(first)) }
+func elapsedClock(origin time.Time, elapsed time.Duration) int64 {
+	return origin.Unix() + int64(elapsed/time.Second)
+}
+func displayTime(start, now, wall int64) int64 {
+	if start == 0 {
+		return 0
 	}
-	return !session && !t.Blocked && now-t.LastBoot >= 86400 && (expired(t.Remote, now, interval(c.Opts[10])) || expired(t.Internet, now, interval(c.Opts[11])))
+	return wall - (now - start)
+}
+
+// A brief change pauses the outage. Never count the gap or reboot during it.
+func outage(start, pause *int64, now int64, bad bool) {
+	if *start > now || *pause > now {
+		*start, *pause = 0, 0
+	}
+	if *pause != 0 && now-*pause >= 90 {
+		*start, *pause = 0, 0
+	}
+	if bad {
+		if *pause != 0 {
+			*start += now - *pause
+			*pause = 0
+		}
+		mark(start, now, true)
+	} else if *start != 0 && *pause == 0 {
+		*pause = now
+	}
+}
+func (t *Timers) decide(c Config, now int64, online bool, targets, reachable int, session, maintenance bool) bool {
+	if maintenance || c.Stopped {
+		t.Internet, t.Remote, t.NetPause, t.RemotePause, t.Stable, t.DownSince, t.LinkSince = 0, 0, 0, 0, 0, 0, 0
+		return false
+	}
+	if now-t.LastSample > 120 || now < t.LastSample {
+		t.Stable = 0
+	}
+	t.LastSample = now
+	mark(&t.LinkSince, now, online)
+	mark(&t.DownSince, now, !online)
+	outage(&t.Internet, &t.NetPause, now, !online)
+	if targets == 0 {
+		t.Remote, t.RemotePause = 0, 0
+	} else {
+		outage(&t.Remote, &t.RemotePause, now, online && reachable == 0)
+	}
+	mark(&t.Stable, now, online && (reachable > 0 || targets == 0))
+	if t.Stable > 0 && now-t.Stable >= 300 {
+		t.Blocked = false
+	}
+	remote := online && targets > 0 && reachable == 0 && now-t.LinkSince >= 30 && expired(t.Remote, now, interval(c.Opts[10]))
+	offline := !online && now-t.DownSince >= 30 && expired(t.Internet, now, interval(c.Opts[11]))
+	return !session && !t.Blocked && now-t.LastBoot >= 86400 && (remote || offline)
 }
 func allowed(key string, seconds int64) bool {
 	if timers.Attempts == nil {
 		timers.Attempts = map[string]int64{}
 	}
-	now := time.Now().Unix()
+	now := policyNow()
 	if prev := timers.Attempts[key]; prev > 0 && now >= prev && now-prev < seconds {
 		return false
 	}
@@ -423,9 +491,11 @@ func measure() {
 	if incomplete {
 		time.AfterFunc(5*time.Second, signal)
 	}
-	now := time.Now().Unix()
-	h.Checked = now
-	maint := c.Until < 0 || c.Until > now
+	now := policyNow()
+	timers.Stamp, timers.Uptime = now, uptimeSeconds()
+	h.Checked = time.Now().Unix()
+	auditRuntime(c, &h, now)
+	maint := c.Until < 0 || c.Until > h.Checked
 	if c.Until > 0 && !maint {
 		cfg.Until = 0
 		cfg.Rev++
@@ -438,6 +508,7 @@ func measure() {
 		}
 	}
 	if networkChanged(last, h) {
+		requestLinks()
 		requestDiagnosis()
 	}
 	if last.Checked != 0 && last.Online != h.Online {
@@ -499,7 +570,7 @@ func measure() {
 		}
 		stats[k] = s
 		broken := !s.Connected || hasRDP && !s.RDP || len(s.Registered) < len(n.Rules)
-		reviewResult("node/"+k, started, !broken)
+		reviewResult("node/"+k, started, !broken && s.PID > 0)
 		if broken {
 			if !countFailure(k, now, interval(c.Opts[9]), maint || h.Warming) {
 				continue
@@ -511,7 +582,7 @@ func measure() {
 				}
 				record(k, msg, true)
 				notify(c, 13, k+" · "+msg)
-				b, _ := json.Marshal(map[string]any{"at": now, "node": k, "probe": s, "host": h})
+				b, _ := json.Marshal(map[string]any{"at": h.Checked, "node": k, "probe": s, "host": h})
 				atomic("data/incident-"+n.IP+".json", b)
 			}
 		} else {
@@ -534,7 +605,7 @@ func measure() {
 	if !maint && c.Heal.Forward {
 		syncForwards()
 	}
-	if !maint && !h.Warming && h.Online && !h.Session && c.Opts[6] == true {
+	if !maint && !h.Warming && h.Online && (timers.DownSince == 0 && (timers.LinkSince == 0 || now-timers.LinkSince >= 30)) && !h.Session && c.Opts[6] == true {
 		for _, n := range c.Nodes {
 			k := n.Name
 			v, ok := sample[k]
@@ -545,10 +616,10 @@ func measure() {
 				continue
 			}
 			if allowed("node/"+k, 300) {
-				reviewLater("node/"+k, k, 25*time.Second)
 				record(k, "连续检测失败，单独重连此节点", true)
 				stopWorker(k)
 				reconcile()
+				reviewLater("node/"+k, k, 25*time.Second)
 				break
 			}
 		}
@@ -569,28 +640,30 @@ func measure() {
 		record("资源", "可用磁盘或内存不足", true)
 		notify(c, 13, "可用磁盘或内存不足")
 	}
-	if !h.Warming && !maint && !c.Stopped && c.Heal.Wifi && !h.Session && !h.Online && reachable == 0 && timers.Internet > 0 && now-timers.Internet >= 15 && !wlanActive.Load() && allowed("wifi", 120) && wlanActive.CompareAndSwap(false, true) {
-		if len(c.WiFi) > 0 {
-			go trySaved(c)
-		} else {
-			reviewLater("/wifi", "网络", 65*time.Second)
-			go networkHeal(now-timers.Internet, timers.Internet > 0)
-		}
+	if !h.Warming && !maint && !c.Stopped && c.Heal.Wifi && !h.Session && !h.Online && reachable == 0 && timers.DownSince > 0 && now-timers.DownSince >= 15 && !wlanActive.Load() && allowed("wifi", 120) && wlanActive.CompareAndSwap(false, true) {
+		age := now - timers.DownSince
+		reset := age >= 1800 && allowed("wifi-reset", 1800)
+		go recoverWiFi(c, age, reset)
 	}
 
 	reboot := false
 	if !h.Warming || maint || c.Stopped {
 		if incomplete && !maint && !c.Stopped {
-			mark(&timers.Internet, now, !h.Online)
-			if !h.Online || reachable > 0 {
-				timers.Remote = 0
-			}
+			outage(&timers.Internet, &timers.NetPause, now, !h.Online)
+			mark(&timers.DownSince, now, !h.Online)
+			mark(&timers.LinkSince, now, h.Online)
+			timers.Stable = 0
+			outage(&timers.Remote, &timers.RemotePause, now, false)
 		} else {
 			reboot = timers.decide(c, now, h.Online, targets, reachable, h.Session, maint)
 		}
 	}
-	h.RemoteSince = timers.Remote
-	h.NetSince = timers.Internet
+	if timers.RemotePause == 0 {
+		h.RemoteSince = displayTime(timers.Remote, now, h.Checked)
+	}
+	if timers.NetPause == 0 {
+		h.NetSince = displayTime(timers.Internet, now, h.Checked)
+	}
 	if prev := timers.Attempts["restart-request"]; prev > 0 && now >= prev && now-prev < 900 {
 		reboot = false
 	}
@@ -660,7 +733,7 @@ func monitor() {
 		watch := cfg.Heal.Watch
 		lock.Unlock()
 		if watch {
-			atomic("data/beat", []byte(time.Now().Format(time.RFC3339)))
+			atomic("data/beat", []byte(fmt.Sprint(uptimeSeconds())))
 		} else {
 			os.Remove("data/beat")
 		}

@@ -1,12 +1,10 @@
 package main
 
 import (
-	"context"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
-	"os"
-	"os/exec"
-	"path/filepath"
+
+	"strings"
 	"time"
 )
 
@@ -25,25 +23,51 @@ func ensureWireless() {
 		time.Sleep(3 * time.Second)
 	}
 }
-func networkHeal(seconds int64, offline bool) {
+func wifiStage(age int64, reset bool) string {
+	if age >= 1800 && reset {
+		return "reset"
+	}
+	if age >= 300 {
+		return "renew"
+	}
+	return "connect"
+}
+func recoverWiFi(c Config, age int64, reset bool) {
 	defer wlanActive.Store(false)
 	defer signal()
-	if remoteSession() || internetOK() {
+	defer refreshWiFi()
+	defer func() {
+		lock.Lock()
+		if cfg.Rev == c.Rev {
+			reviewLater("/wifi", "无线网络", 5*time.Second)
+		}
+		lock.Unlock()
+	}()
+	if airplane() || !wifiPermitted(c.Rev) || internetOK() {
 		return
 	}
-	mode := "connect"
-	if offline && seconds >= 1800 && seconds%1800 < 140 {
-		mode = "reset"
-	} else if offline && seconds >= 300 {
-		mode = "renew"
+	ensureWireless()
+	mode := wifiStage(age, reset)
+	if mode != "connect" && wifiPermitted(c.Rev) {
+		out, err := networkCommand(mode, adapter{}, 0)
+		if err != nil {
+			record("网络", "无线网卡恢复未完成，继续检查可用网络", true)
+		} else if strings.Contains(string(out), "applied") {
+			action := "续租 DHCP 地址"
+			if mode == "reset" {
+				action = "重启无线网卡"
+			}
+			time.Sleep(5 * time.Second)
+			ok := internetOK()
+			result := "后仍未联网"
+			if ok {
+				result = "后已恢复联网"
+			}
+			record("网络", action+result, !ok)
+			if ok {
+				return
+			}
+		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-	exe := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	cmd := exec.CommandContext(ctx, exe, "-NoProfile", "-NonInteractive", "-File", "network.ps1", mode)
-	if err := cmd.Run(); err != nil {
-		record("网络", "网络恢复未完成，将稍后重试", true)
-	} else {
-		record("网络", "已执行无线网络恢复检查", false)
-	}
+	trySaved(c)
 }

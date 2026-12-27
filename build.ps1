@@ -1,4 +1,4 @@
-$ErrorActionPreference='Stop'
+﻿$ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 $sdk="node_modules\webview"
 if(!(Test-Path "$sdk\lib\net462")){
@@ -11,8 +11,8 @@ Copy-Item "$sdk\lib\net462\Microsoft.Web.WebView2.Core.dll","$sdk\lib\net462\Mic
 $env:GOARCH="amd64"
 Push-Location engine
 try{go build -trimpath -o ..\dist\Guardian.Engine.exe .;if($LASTEXITCODE){throw 'engine build failed'}}finally{Pop-Location}
-Copy-Item vendor-bin\frpc.exe,vendor-bin\frp-LICENSE.txt,network.ps1 dist -Force
-[IO.File]::WriteAllText((Resolve-Path dist\network.ps1).Path,(Get-Content network.ps1 -Raw -Encoding UTF8),[Text.UTF8Encoding]::new($true))
+Copy-Item vendor-bin\frpc.exe,vendor-bin\frp-LICENSE.txt,engine\network.ps1 dist -Force
+[IO.File]::WriteAllText((Resolve-Path dist\network.ps1).Path,(Get-Content engine\network.ps1 -Raw -Encoding UTF8),[Text.UTF8Encoding]::new($true))
 node_modules\.bin\esbuild.cmd app.js --bundle --minify --outfile=dist/app.js
 if($LASTEXITCODE){throw 'JS build failed'}
 node -e "let f=require('fs'),p=f.readFileSync('icon.png'),b=Buffer.alloc(22);b[2]=1;b[4]=1;b[10]=1;b[12]=32;b.writeUInt32LE(p.length,14);b[18]=22;f.writeFileSync('dist/icon.ico',Buffer.concat([b,p]))"

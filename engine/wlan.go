@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"golang.org/x/sys/windows"
+	"math/bits"
 	"net"
 	"strings"
 	atom "sync/atomic"
+	"syscall"
 	"time"
 	"unsafe"
 )
@@ -172,7 +174,23 @@ func wifiPermitted(rev int64) bool {
 	return ok && !remoteSession()
 }
 func tlsReachable(ctx context.Context, address string) bool {
-	d := tls.Dialer{NetDialer: &net.Dialer{}, Config: &tls.Config{MinVersion: tls.VersionTLS12}}
+	return tlsOn(ctx, address, 0)
+}
+func tlsOn(ctx context.Context, address string, index int) bool {
+	dial := &net.Dialer{}
+	if index > 0 {
+		dial.Control = func(_, _ string, c syscall.RawConn) error {
+			var sockErr error
+			err := c.Control(func(h uintptr) {
+				sockErr = windows.SetsockoptInt(windows.Handle(h), windows.IPPROTO_IP, 31, int(bits.ReverseBytes32(uint32(index))))
+			})
+			if err != nil {
+				return err
+			}
+			return sockErr
+		}
+	}
+	d := tls.Dialer{NetDialer: dial, Config: &tls.Config{MinVersion: tls.VersionTLS12}}
 	c, err := d.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return false
@@ -180,7 +198,8 @@ func tlsReachable(ctx context.Context, address string) bool {
 	c.Close()
 	return true
 }
-func internetOK() bool {
+func internetOK() bool { return internetOn(0) }
+func internetOn(index int) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	targets := []string{"223.5.5.5:443", "1.1.1.1:443", "8.8.8.8:443"}
@@ -194,7 +213,7 @@ func internetOK() bool {
 				case <-time.After(time.Duration(i) * 350 * time.Millisecond):
 				}
 			}
-			results <- tlsReachable(ctx, address)
+			results <- tlsOn(ctx, address, index)
 		}()
 	}
 	for range targets {
@@ -210,9 +229,7 @@ func internetOK() bool {
 	return false
 }
 func trySaved(c Config) {
-	defer wlanActive.Store(false)
-	defer signal()
-	defer refreshWiFi()
+
 	if !wifiPermitted(c.Rev) || internetOK() {
 		return
 	}
@@ -226,8 +243,12 @@ func trySaved(c Config) {
 		return
 	}
 	defer closeWLAN(h)
-	_, targets := savedProfiles(h)
-	plan := wifiOrder(c.WiFi, targets)
+	info, targets := savedProfiles(h)
+	names := c.WiFi
+	if len(names) == 0 {
+		names = info.Profiles
+	}
+	plan := wifiOrder(names, targets)
 	if len(plan) == 0 {
 		record("网络", "优先列表没有后台可用的网络，请检查 Windows 保存的配置", true)
 		return
@@ -243,6 +264,7 @@ func runWiFiPlan(plan []wlanTarget, permitted, online func() bool, connect func(
 		if !connect(t) {
 			continue
 		}
+		time.AfterFunc(4*time.Second, requestLinks)
 		record("网络", fmt.Sprintf("正在尝试连接 Wi-Fi · %s", t.Name), false)
 		for range 5 {
 			wait()

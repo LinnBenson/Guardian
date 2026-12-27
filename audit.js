@@ -33,6 +33,6 @@ export function auditRows(data,live,esc,btn,Copy){
  ['本机地址',h.IP||'无'],...(d.Event?[['历史冲突 · '+d.EventTime,d.Peer||'未记录对端']]:[])
  ])+group('重启保护',[
  ['策略状态',data.stopped||data.until?'已暂停':h.Pending?'等待最终复检':h.Blocked?'等待稳定恢复':h.Cooldown?'冷却 '+Math.ceil(h.Cooldown/60)+' 分钟':h.Session?'会话保护':data.opts[10]==='关闭'&&data.opts[11]==='关闭'?'已关闭':'监测中'],
- ['所有 RDP 失联 · '+data.opts[10],since(h.RemoteSince)],['互联网断开 · '+data.opts[11],since(h.NetSince)],['睡眠策略',h.Sleep||'待检查'],['磁盘可用超过 1 GB',h.Disk],['内存使用低于 95%',h.Memory],['来电开机','需在 BIOS 确认']
+ ['所有 RDP 失联 · '+data.opts[10],since(h.RemoteSince)],['互联网断开 · '+data.opts[11],since(h.NetSince)],['睡眠策略',h.Sleep||'待检查'],['后台私有内存',h.Resources?.MB?h.Resources.MB+' MB':'待检查',h.Resources?.Warning],['后台句柄 / 线程',h.Resources?h.Resources.Handles+' / '+h.Resources.Threads:'待检查',h.Resources?.Warning],['磁盘可用超过 1 GB',h.Disk],['内存使用低于 95%',h.Memory],['来电开机','需在 BIOS 确认']
  ])
 }

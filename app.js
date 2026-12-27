@@ -19,7 +19,7 @@ function health(){
  const onlineNodes=nodes().filter(active),waiting=nodes().filter(down),h=data.heal
  const state=live.health.RDP?'正常':'未通过'
  const broken=nodes().reduce((k,n)=>k+n.rules.filter(r=>problem(n,r)).length,0), badPorts=Object.values(live.ports||{}).filter(p=>p.Status!=='正常').length+Object.keys(live.failures||{}).length
- const alerts=!live.health.RDP||broken>0||live.mirror===false||live.diagnosis?.Failed||['late','disabled'].includes(live.diagnosis?.Task)||waiting.length>0||!live.health.Online||live.health.RemoteSince>0||Object.keys(live.failures).length>0||Object.values(live.ports||{}).some(p=>p.Status!=="正常")
+ const alerts=live.health.Resources?.Warning||!live.health.RDP||broken>0||live.mirror===false||live.diagnosis?.Failed||['late','disabled'].includes(live.diagnosis?.Task)||waiting.length>0||!live.health.Online||live.health.RemoteSince>0||Object.keys(live.failures).length>0||Object.values(live.ports||{}).some(p=>p.Status!=="正常")
  const summary=data.stopped?'FRP 已停止':data.until?'维护中':alerts?'需要关注':'守护运行中'
  const tiles=[
  [Server,'FRP 节点',onlineNodes.length+' / '+nodes().length+' 在线',waiting.length?'重连中':onlineNodes.length?'正常':'待连接','nav0'],
@@ -167,27 +167,29 @@ function validateHost(v){
  if(['::','0.0.0.0','255.255.255.255'].includes(text))return '请填写具体的目标地址'
  v.host=text
 }
-function nodeForm(n){modal(n?'编辑节点':'添加节点',input('名称','name',n?.name)+input('服务器 IPv4','ip',n?.ip||'')+input('控制端口','port',n?.port||7000,true)+(n?'':targetInput()+input('远程桌面入口','entry',13389,true))+'<label>FRP 令牌<input name="token" type="password" autocomplete="off" placeholder="新增、改名或修改地址时必填"></label>',v=>{
- if(!n){let e=validateHost(v);if(e)return e}
+function nodeForm(n){modal(n?'编辑节点':'添加节点',input('名称','name',n?.name)+input('服务器 IPv4','ip',n?.ip||'')+input('控制端口','port',n?.port||7000,true)+'<label>FRP 令牌<input name="token" type="password" autocomplete="off" placeholder="新增、改名或修改地址时必填"></label>',v=>{
+
  v.ip=v.ip.trim()
  if(new TextEncoder().encode(v.token).length>1024)return '令牌长度不能超过 1024 字节'
  if(!n&&nodes().length>=32)return '最多添加 32 个节点'
  if((!n||n.name!==v.name.trim()||n.ip!==v.ip||n.port!==+v.port)&&!v.token)return '新增节点、改名或修改服务器地址时，请填写 FRP 令牌'
- if((!n&&+v.entry===+v.port)||n?.rules.some(r=>r.remote===+v.port))return '远端端口不能与控制端口相同'
+ if(n?.rules.some(r=>r.remote===+v.port))return '远端端口不能与控制端口相同'
  if(v.ip.split('.').length!==4||!v.ip.split('.').every(t=>/^(0|[1-9]\d{0,2})$/.test(t)&&+t<=255))return '请填写有效的 IPv4 地址'
  if(nodes().some(a=>a!==n&&(a.name===v.name.trim()||a.ip===v.ip&&a.port===+v.port)))return '节点名称或地址重复'
- let m=n||{rules:[{name:'远程桌面',host:v.host,local:live.health.Port||3389,remote:+v.entry}]}
+ let m=n||{rules:[]}
  Object.assign(m,{token:v.token||undefined,name:v.name.trim(),ip:v.ip,port:+v.port,code:n?.code||v.name.trim().slice(0,2).toUpperCase()})
  if(!n)selected=nodes().push(m)-1
  tab=0;query='';log(n?'已更新节点':'已添加节点')
 })}
-function ruleForm(i,j){let r=nodes()[i]?.rules[j];modal(r?'编辑隧道':'添加隧道','<label>节点<select name="node">'+nodes().map((m,k)=>'<option value="'+k+'" '+(k===i?'selected':'')+'>'+esc(m.name)+'</option>').join('')+'</select></label>'+input('服务','name',r?.name||'Web')+targetInput(r?.host||'127.0.0.1')+input('本机端口','local',r?.local||8080,true)+input('远端端口','remote',r?.remote||18080,true),v=>{
+function ruleForm(i,j){let r=nodes()[i]?.rules[j];modal(r?'编辑隧道':'添加隧道','<label>节点<select name="node">'+nodes().map((m,k)=>'<option value="'+k+'" '+(k===i?'selected':'')+'>'+esc(m.name)+'</option>').join('')+'</select></label>'+input('服务','name',r?.name??'')+targetInput(r?.host||'127.0.0.1')+input('本机端口','local',r?.local??'',true)+input('远端端口','remote',r?.remote??'',true),v=>{
  let error=validateHost(v);if(error)return error
  let m=nodes()[v.node];if((!r||i!==+v.node)&&m.rules.length>=128)return '单个节点最多 128 条隧道';if(m.port===+v.remote||m.rules.some(x=>x!==r&&(x.remote===+v.remote||x.name===v.name.trim())))return '名称或远端端口已占用'
  let obj={name:v.name.trim(),host:v.host,local:+v.local,remote:+v.remote}
  if(r&&i===+v.node)Object.assign(r,obj);else{if(r)nodes()[i].rules.splice(j,1);m.rules.push(obj)}
  selected=+v.node;query='';problemsOnly=false;if(tab===1&&order.currentServer(nodes()))order.resetFilter(m.name);log('已保存隧道 · '+obj.name,m)
-})}
+})
+ if(!r)dlg.querySelector('[name=local]').focus()
+}
 let suppressMenu=false
 document.addEventListener('pointerdown',e=>{suppressMenu=!!(e.target.closest('[data-a=menu]')&&$('.menu:popover-open'))},true)
 window.addEventListener('resize',()=>$('.menu:popover-open')?.hidePopover())
@@ -366,7 +368,7 @@ rpc('get')
 nativePort()
 setInterval(()=>{if(!waiting&&!dlg.open&&!$('.menu')&&!document.activeElement?.matches('input,select'))rpc('get')},5000)
 setInterval(()=>{if($('time'))$('time').textContent=clock()},1000)
-order.setup(nodes,render,toast)
+order.setup(nodes,render,toast,keys=>{if(!waiting&&connected){data.wifi=keys;save()}})
 
 function about(){
  return '<div class="aboutHero"><img src="icon.png" alt=""><div><div class="aboutName">Guardian <span>v'+esc(version)+'</span></div><p>FRP 连接管理与无人值守</p></div></div>'+

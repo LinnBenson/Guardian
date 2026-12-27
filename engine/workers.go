@@ -110,6 +110,7 @@ func (w *Worker) run(ctx context.Context, n Node) {
 	defer close(w.done)
 	p := fmt.Sprintf("data/node-%s-%d.json", n.IP, n.Port)
 	defer os.Remove(p)
+	retrying := false
 	delay := 3 * time.Second
 	for ctx.Err() == nil {
 		start := time.Now()
@@ -131,6 +132,15 @@ func (w *Worker) run(ctx context.Context, n Node) {
 			w.mu.Lock()
 			w.pid = cmd.Process.Pid
 			w.mu.Unlock()
+			if retrying {
+				go func() {
+					lock.Lock()
+					defer lock.Unlock()
+					if workers[n.Name] == w {
+						reviewLater("node/"+n.Name, n.Name, 20*time.Second)
+					}
+				}()
+			}
 			scan := bufio.NewScanner(reader)
 			for scan.Scan() {
 				w.line(n, scan.Text())
@@ -171,6 +181,7 @@ func (w *Worker) run(ctx context.Context, n Node) {
 			case <-time.After(2 * time.Second):
 			}
 		}
+		retrying = true
 		record(n.Name, "正在重新启动 frpc", false)
 		delay = min(delay*2, time.Minute)
 	}
@@ -186,6 +197,7 @@ func stopWorker(k string) {
 		delete(failures, k)
 		delete(failureSample, k)
 		delete(stats, k)
+		delete(reviews, "node/"+k)
 	}
 }
 func reconcile() {
@@ -247,6 +259,8 @@ func (l *listener) serve() {
 				if listeners[l.f.Port] == l {
 					delete(listeners, l.f.Port)
 					l.stop()
+					bindErrors[l.f.Port] = "监听意外结束"
+					record("本机", fmt.Sprintf("端口 %d 监听意外结束，等待恢复", l.f.Port), true)
 				}
 				lock.Unlock()
 			}
@@ -309,11 +323,29 @@ func syncForwards() {
 			bindErrors[k] = "监听失败"
 			continue
 		}
+		repairing := bindErrors[k] != ""
 		delete(bindErrors, k)
 		ctx, cancel := context.WithCancel(context.Background())
 		l := &listener{f, a, ctx, cancel, make(chan struct{}, 128)}
 		listeners[k] = l
 		go l.serve()
+		if repairing {
+			go func() {
+				time.Sleep(time.Second)
+				owners, err := tcpOwners()
+				lock.Lock()
+				defer lock.Unlock()
+				if listeners[k] != l {
+					return
+				}
+				verified := err == nil && owners[addr(f.Bind, k)] == os.Getpid()
+				msg := "监听恢复复检通过"
+				if !verified {
+					msg = "监听已重新绑定，未能确认端口归属"
+				}
+				record("本机", fmt.Sprintf("端口 %d · %s", k, msg), !verified)
+			}()
+		}
 	}
 }
 func probe(host string, p int, rdp bool) (bool, int) {

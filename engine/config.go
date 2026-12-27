@@ -38,6 +38,8 @@ type Forward struct {
 	On   bool   `json:"on"`
 }
 type Healing struct {
+	Wired     bool   `json:"wired"`
+	Radio     bool   `json:"radio"`
 	Windows   bool   `json:"windows"`
 	WSL       bool   `json:"wsl"`
 	Wifi      bool   `json:"wifi"`
@@ -63,7 +65,7 @@ type Config struct {
 }
 
 func defaults() Config {
-	return Config{Nodes: []Node{}, Forwards: []Forward{}, Opts: []any{true, true, false, true, true, "7 天", true, true, true, "30 秒", "关闭", "关闭", false, true, true, true}, Heal: Healing{false, false, true, true, true, true, "连续 3 次", "5 分钟", true}, Rev: 1}
+	return Config{Nodes: []Node{}, Forwards: []Forward{}, Opts: []any{true, true, false, true, true, "7 天", true, true, true, "30 秒", "关闭", "关闭", false, true, true, true}, Heal: Healing{Wired: true, Radio: true, Wifi: true, Forward: true, Watch: true, Rdp: true, Threshold: "连续 3 次", Cool: "5 分钟", Protect: true}, Rev: 1}
 }
 
 var cfg Config
@@ -258,6 +260,8 @@ func decodeSettings(b []byte) (Config, error) {
 	if e != nil {
 		return c, e
 	}
+	c.Heal.Wired = true
+	c.Heal.Radio = true
 	c.Heal.Windows = true
 	c.Heal.WSL = true
 	if e = json.Unmarshal(plain, &c); e != nil {

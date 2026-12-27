@@ -7,7 +7,7 @@ try{
 export const busy=()=>!!drag
 export function remember(){
  const offsets=Array.from(document.querySelectorAll('.scroll,.servers'),el=>[el.scrollLeft,el.scrollTop])
- const focused=document.activeElement.closest('.sortHandle')?.closest('.tunnel').dataset.sort
+ const focused=document.activeElement.closest('.sortHandle')?.closest('[data-sort]').dataset.sort
  return ()=>{
   document.querySelectorAll('.scroll,.servers').forEach((el,i)=>el.scrollTo(...(offsets[i]||[0,0])))
   if(focused)visible().find(el=>el.dataset.sort===focused)?.querySelector('.sortHandle').focus({preventScroll:true})
@@ -26,8 +26,8 @@ export function filters(nodes,esc){
  const chip=(name,count)=>'<button data-server="'+esc(name)+'" aria-pressed="'+(server===name)+'">'+esc(name||'全部')+'<small>'+count+'</small></button>'
  return '<div class="servers" role="group" aria-label="按服务器筛选">'+chip('',nodes.reduce((n,m)=>n+m.rules.length,0))+nodes.map(m=>chip(m.name,m.rules.length)).join('')+'</div>'
 }
-const visible=()=>Array.from(document.querySelectorAll('.tunnel:not([hidden])'))
-export function setup(nodes,render,toast){
+const visible=()=>Array.from(document.querySelectorAll('[data-sort]:not([hidden])'))
+export function setup(nodes,render,toast,saveWifi){
  document.addEventListener('click',e=>{
   const chip=e.target.closest('[data-server]')
   if(!chip)return
@@ -41,6 +41,10 @@ export function setup(nodes,render,toast){
   if(from===to||to<0||to>=rows.length||!rows[from].isConnected)return
   const keys=rows.map(el=>el.dataset.sort), subset=new Set(keys)
   keys.splice(to,0,...keys.splice(from,1))
+  if(rows[from].classList.contains('priority')){
+   saveWifi(keys)
+   return
+  }
   let index=0
   const next=ordered(nodes()).map(({key})=>subset.has(key)?keys[index++]:key)
   ranks=new Map(next.map((key,i)=>[key,i]))
@@ -53,7 +57,7 @@ export function setup(nodes,render,toast){
   if(e.key==='Escape')return end()
   if(!e.altKey||!e.target.closest('.sortHandle')||drag||!['ArrowUp','ArrowDown'].includes(e.key))return
   e.preventDefault()
-  const rows=visible(), from=rows.indexOf(e.target.closest('.tunnel'))
+  const rows=visible(), from=rows.indexOf(e.target.closest('[data-sort]'))
   commit(rows,from,from+(e.key==='ArrowUp'?-1:1))
   document.activeElement.scrollIntoView({block:'nearest'})
  })
@@ -87,7 +91,7 @@ export function setup(nodes,render,toast){
  document.addEventListener('pointerdown',e=>{
   const handle=e.target.closest('.sortHandle')
   if(!handle||drag||e.button!==0)return
-  const rows=visible(),from=rows.indexOf(handle.closest('.tunnel'))
+  const rows=visible(),from=rows.indexOf(handle.closest('[data-sort]'))
   if(rows.length<2)return
   handle.setPointerCapture(e.pointerId)
   drag={handle,id:e.pointerId,rows,from,to:from,y:e.clientY,box:handle.closest('.scroll')}

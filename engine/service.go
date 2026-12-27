@@ -75,7 +75,7 @@ func snapshot() any {
 	}
 	logLock.Lock()
 	defer logLock.Unlock()
-	return map[string]any{"ports": reports, "config": c, "states": m, "logs": logs, "health": health, "failures": bindErrors, "telegram": cfg.Bot != "", "heartbeat": cfg.Pulse != "", "maintenance": cfg.Until, "wireless": wireless, "switching": wlanActive.Load(), "mirror": mirrorOK, "diagnosis": diagnosis}
+	return map[string]any{"ports": reports, "config": c, "states": m, "logs": logs, "health": health, "failures": bindErrors, "telegram": cfg.Bot != "", "heartbeat": cfg.Pulse != "", "maintenance": cfg.Until, "uplink": uplink, "wireless": wireless, "switching": wlanActive.Load(), "mirror": mirrorOK, "diagnosis": diagnosis}
 }
 
 var trigger = make(chan struct{}, 1)
@@ -101,6 +101,7 @@ func apply(r request) error {
 		for k, w := range workers {
 			if w.state().PID == 0 && cfg.Opts[7] == true {
 				stopWorker(k)
+				reviewLater("node/"+k, k, 25*time.Second)
 			}
 		}
 		reconcile()
@@ -122,6 +123,7 @@ func apply(r request) error {
 		portSignal(true)
 		return nil
 	case "wifi":
+		requestLinks()
 		go refreshWiFi()
 		return nil
 	case "inspect":
@@ -144,6 +146,7 @@ func apply(r request) error {
 		}
 		stopWorker(r.Name)
 		reconcile()
+		reviewLater("node/"+r.Name, r.Name, 25*time.Second)
 		record(r.Name, "已请求重新连接", false)
 		signal()
 		return nil
@@ -164,6 +167,7 @@ func apply(r request) error {
 			return e
 		}
 		cfg = c
+		requestLinks()
 		policyFlags()
 		portSignal(false)
 		record("维护", "维护策略已更新", false)
@@ -230,6 +234,7 @@ func apply(r request) error {
 			return e
 		}
 		cfg = c
+		requestLinks()
 		reconcile()
 		portSignal(false)
 		record("设置", "配置已保存并应用", false)
@@ -293,7 +298,7 @@ func (service) Execute(_ []string, ch <-chan svc.ChangeRequest, status chan<- sv
 	json.Unmarshal(b, &logs)
 	b, _ = os.ReadFile("data/timers.json")
 	json.Unmarshal(b, &timers)
-	timers.onStart(bootID())
+	timers.resume(policyNow(), uptimeSeconds())
 	files, _ := filepath.Glob("data/node-*.json")
 	for _, f := range files {
 		os.Remove(f)
@@ -317,6 +322,7 @@ func (service) Execute(_ []string, ch <-chan svc.ChangeRequest, status chan<- sv
 			go handle(c)
 		}
 	}()
+	go monitorLinks()
 	go diagnosticLoop()
 	go monitor()
 	go watchPorts()
