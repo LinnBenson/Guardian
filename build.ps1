@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference='Stop'
+$ErrorActionPreference='Stop'
 Set-Location $PSScriptRoot
 $sdk="node_modules\webview"
 if(!(Test-Path "$sdk\lib\net462")){
@@ -16,5 +16,5 @@ Copy-Item vendor-bin\frpc.exe,vendor-bin\frp-LICENSE.txt,engine\network.ps1 dist
 node_modules\.bin\esbuild.cmd app.js --bundle --minify --outfile=dist/app.js
 if($LASTEXITCODE){throw 'JS build failed'}
 node -e "let f=require('fs'),p=f.readFileSync('icon.png'),b=Buffer.alloc(22);b[2]=1;b[4]=1;b[10]=1;b[12]=32;b.writeUInt32LE(p.length,14);b[18]=22;f.writeFileSync('dist/icon.ico',Buffer.concat([b,p]))"
-& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /win32manifest:Guardian.manifest /r:System.Web.Extensions.dll /platform:x64 /win32icon:dist/icon.ico /out:dist/Guardian.exe /r:dist/Microsoft.Web.WebView2.Core.dll /r:dist/Microsoft.Web.WebView2.WinForms.dll Host.cs PortProxy.cs
+& "$env:windir\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /win32manifest:Guardian.manifest /r:System.Web.Extensions.dll /platform:x64 /win32icon:dist/icon.ico /out:dist/Guardian.exe /r:dist/Microsoft.Web.WebView2.Core.dll /r:dist/Microsoft.Web.WebView2.WinForms.dll Host.cs PortProxy.cs UserWifi.cs
 if($LASTEXITCODE){throw 'Host build failed'}

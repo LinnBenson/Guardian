@@ -47,6 +47,7 @@ func record(name, msg string, warn bool) {
 }
 
 type request struct {
+	Previous     string `json:"previous,omitempty"`
 	Confirmation string `json:"confirmation"`
 	Op           string `json:"op"`
 	Data         Config `json:"data"`
@@ -109,7 +110,7 @@ func snapshot() map[string]any {
 	}
 	logLock.Lock()
 	defer logLock.Unlock()
-	return map[string]any{"ports": reports, "config": c, "states": m, "logs": logs, "health": health, "failures": bindErrors, "telegram": cfg.Bot != "", "heartbeat": cfg.Pulse != "", "maintenance": cfg.Until, "uplink": uplink, "wireless": wireless, "switching": wlanActive.Load(), "mirror": mirrorOK, "diagnosis": diagnosis}
+	return map[string]any{"ports": reports, "config": c, "states": m, "logs": logs, "health": health, "failures": bindErrors, "telegram": cfg.Bot != "", "heartbeat": cfg.Pulse != "", "maintenance": cfg.Until, "uplink": uplink, "manualWifi": manual, "wifiHistory": wifiHistory, "wireless": wireless, "switching": wlanActive.Load(), "mirror": mirrorOK, "diagnosis": diagnosis}
 }
 
 var trigger = make(chan struct{}, 1)
@@ -156,6 +157,8 @@ func apply(r request) error {
 		}
 		portSignal(true)
 		return nil
+	case "wifiConnect":
+		return startManual(r)
 	case "wifi":
 		requestLinks()
 		go refreshWiFi()
@@ -342,6 +345,7 @@ type service struct{}
 
 func (service) Execute(_ []string, ch <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending}
+	loadProfileHistory()
 	if loadSettings(true) != nil {
 		return true, 2
 	}
@@ -393,10 +397,21 @@ func (service) Execute(_ []string, ch <-chan svc.ChangeRequest, status chan<- sv
 	go diagnosticLoop()
 	go monitor()
 	go watchPorts()
-	running := svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
+	running := svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent}
 	status <- running
 	for s := range ch {
 		switch s.Cmd {
+		case svc.PowerEvent:
+			if s.EventType == 7 || s.EventType == 18 {
+				lock.Lock()
+				resumeUntil = policyNow() + 90
+				loss = failureWindow{}
+				clear(failures)
+				lock.Unlock()
+				requestLinks()
+				requestDiagnosis()
+				signal()
+			}
 		case svc.Interrogate:
 			status <- running
 		case svc.Stop, svc.Shutdown:

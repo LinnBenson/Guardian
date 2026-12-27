@@ -32,42 +32,51 @@ func wifiStage(age int64, reset bool) string {
 	}
 	return "connect"
 }
-func recoverWiFi(c Config, age int64, reset bool) {
-	defer wlanActive.Store(false)
-	defer signal()
-	defer refreshWiFi()
+func recoverWiFi(c Config, age int64, reset, path bool) {
+	attempted := false
 	defer func() {
 		lock.Lock()
-		if cfg.Rev == c.Rev {
-			reviewLater("/wifi", "无线网络", 5*time.Second)
+		if attempted && cfg.Rev == c.Rev {
+			if path {
+				reviewLater("/wifi-path", "FRP 备用线路", 5*time.Second)
+			} else {
+				reviewLater("/wifi", "公网连接", 5*time.Second)
+			}
 		}
+		wlanActive.Store(false)
 		lock.Unlock()
+		signal()
 	}()
-	if airplane() || !wifiPermitted(c.Rev) || internetOK() {
+	defer refreshWiFi()
+	online := func() bool {
+		lock.Lock()
+		verified := health.FRP
+		lock.Unlock()
+		return verified || !path && internetOK()
+	}
+	if airplane() || !wifiPermitted(c.Rev, path) || online() {
 		return
 	}
 	ensureWireless()
 	mode := wifiStage(age, reset)
-	if mode != "connect" && wifiPermitted(c.Rev) {
+	if mode != "connect" && wifiPermitted(c.Rev, path) {
 		out, err := networkCommand(mode, adapter{}, 0)
 		if err != nil {
 			record("网络", "无线网卡恢复未完成，继续检查可用网络", true)
 		} else if strings.Contains(string(out), "applied") {
+			attempted = true
+			markWiFiAttempt(false, mode, policyNow())
 			action := "续租 DHCP 地址"
 			if mode == "reset" {
 				action = "重启无线网卡"
 			}
 			time.Sleep(5 * time.Second)
-			ok := internetOK()
-			result := "后仍未联网"
-			if ok {
-				result = "后已恢复联网"
-			}
-			record("网络", action+result, !ok)
-			if ok {
+			if internetOK() {
+				record("网络", action+"后已恢复联网", false)
 				return
 			}
+			record("网络", action+"后仍未联网", true)
 		}
 	}
-	trySaved(c)
+	trySaved(c, path, online, func() { attempted = true; markWiFiAttempt(path, "connect", policyNow()) })
 }

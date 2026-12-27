@@ -185,3 +185,10 @@ header .modeTag:empty{display:none}
 
 section button:is(.node,[data-a^="pref"]):hover:not(.selected){background:#edf2fc;color:#33496a}
 section button:is(.node,[data-a^="pref"]).selected{background:white;color:var(--blue);box-shadow:inset 3px 0 #4264ff,inset 0 0 0 1px #c6d3ff,0 3px 8px #32479a0d}
+
+.wifiRow .wifiConnect{flex:none;color:#3658e9}
+.wifiRow .wifiConnect:hover:not(:disabled){background:#edf2ff}
+.wifiRow .wifiConnect:disabled{opacity:.43;cursor:default}
+.wifiRow.priority span{min-width:0}
+.wifiResult{color:#236d65;overflow-wrap:anywhere}
+.wifiResult.failed{color:#a74e13}

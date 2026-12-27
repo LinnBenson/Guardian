@@ -21,6 +21,10 @@ import (
 )
 
 type Health struct {
+	sampled                                                     time.Time
+	rdpVerified                                                 bool
+	Public, Control, FRP, PathFailure, Guarded                  bool
+	Recovery                                                    string
 	Resources                                                   Resources
 	Warming, Pending, Blocked                                   bool
 	Cooldown                                                    int64
@@ -143,6 +147,7 @@ func inspectLocal(h *Health) {
 			s.Close()
 		}
 	}
+	h.Wifi = wirelessConnected()
 	a, _ := net.Interfaces()
 	ips := []string{}
 	for _, d := range a {
@@ -154,9 +159,6 @@ func inspectLocal(h *Health) {
 			ip, _, _ := net.ParseCIDR(v.String())
 			if ip.To4() != nil && !ip.IsLinkLocalUnicast() {
 				ips = append(ips, ip.String())
-				if strings.Contains(strings.ToLower(d.Name), "wi-fi") || strings.Contains(strings.ToLower(d.Name), "wlan") {
-					h.Wifi = true
-				}
 			}
 		}
 	}
@@ -263,12 +265,16 @@ func (t *Timers) decide(c Config, now int64, online bool, targets, reachable int
 	offline := !online && now-t.DownSince >= 30 && expired(t.Internet, now, interval(c.Opts[11]))
 	return !session && !t.Blocked && now-t.LastBoot >= 86400 && (remote || offline)
 }
+func cooling(key string, now, seconds int64) bool {
+	prev := timers.Attempts[key]
+	return prev > 0 && now >= prev && now-prev < seconds
+}
 func allowed(key string, seconds int64) bool {
 	if timers.Attempts == nil {
 		timers.Attempts = map[string]int64{}
 	}
 	now := policyNow()
-	if prev := timers.Attempts[key]; prev > 0 && now >= prev && now-prev < seconds {
+	if cooling(key, now, seconds) {
 		return false
 	}
 	timers.Attempts[key] = now
@@ -411,6 +417,12 @@ func reviewLater(key, label string, delay time.Duration) {
 	reviews[key] = review{time.Now().Add(delay), label}
 	time.AfterFunc(delay, signal)
 }
+func reviewNetwork(started time.Time, h Health, incomplete bool) {
+	reviewResult("/wifi", started, h.Public)
+	if !incomplete {
+		reviewResult("/wifi-path", started, h.FRP)
+	}
+}
 func reviewResult(key string, started time.Time, ok bool) {
 	r, exists := reviews[key]
 	if !exists || started.Before(r.when) {
@@ -475,7 +487,17 @@ func measure() {
 	}
 	internet := internetOK()
 	wg.Wait()
-	h.Online = internet
+
+	h.Public = internet
+	for _, v := range sample {
+		if v.Connected {
+			h.Control = true
+		}
+	}
+	if !h.Control && !c.Stopped {
+		h.Control = controlReachable(c)
+	}
+
 	lock.Lock()
 	defer lock.Unlock()
 	if c.Rev != cfg.Rev {
@@ -488,6 +510,9 @@ func measure() {
 			incomplete = true
 		}
 	}
+	hosts := controlCandidates(c, sample)
+	h.FRP = verifiedFRP(sample)
+	h.Online = internet || h.FRP
 	if incomplete {
 		time.AfterFunc(5*time.Second, signal)
 	}
@@ -501,11 +526,6 @@ func measure() {
 		cfg.Rev++
 		cfg.save()
 		record("维护", "维护已结束，恢复守护", false)
-	}
-	for _, s := range sample {
-		if s.RDP {
-			h.Online = true
-		}
 	}
 	if networkChanged(last, h) {
 		requestLinks()
@@ -525,7 +545,7 @@ func measure() {
 		clear(failures)
 		clear(failureSample)
 	}
-	reviewResult("/wifi", started, h.Online)
+	reviewNetwork(started, h, incomplete)
 	reviewResult("/rdp", started, h.RDP)
 	var targets, reachable int
 	var threshold int
@@ -535,9 +555,6 @@ func measure() {
 		s, ok := sample[k]
 		if !ok {
 			continue
-		}
-		if s.RDP {
-			h.Online = true
 		}
 		hasRDP := false
 		for _, r := range n.Rules {
@@ -602,6 +619,11 @@ func measure() {
 		}
 		reportStartup(time.Since(first), h, connected, len(sample), reachable, targets)
 	}
+	if reachable == 1 {
+		lastEntrance = now
+	} else if reachable > 1 {
+		lastEntrance = 0
+	}
 	if !maint && c.Heal.Forward {
 		syncForwards()
 	}
@@ -609,7 +631,7 @@ func measure() {
 		signal()
 		return
 	}
-	if !maint && !h.Warming && h.Online && (timers.DownSince == 0 && (timers.LinkSince == 0 || now-timers.LinkSince >= 30)) && !h.Session && c.Opts[6] == true {
+	if !maint && !h.Warming && !wlanActive.Load() && now >= resumeUntil && h.Online && (timers.DownSince == 0 && (timers.LinkSince == 0 || now-timers.LinkSince >= 30)) && !h.Session && c.Opts[6] == true {
 		for _, n := range c.Nodes {
 			k := n.Name
 			v, ok := sample[k]
@@ -617,6 +639,9 @@ func measure() {
 				continue
 			}
 			if !h.RDP && v.Connected && len(v.RDPChecks) > 0 {
+				continue
+			}
+			if len(v.RDPChecks) > 0 && reachable == 0 && protected(now) {
 				continue
 			}
 			if allowed("node/"+k, 300) {
@@ -644,11 +669,11 @@ func measure() {
 		record("资源", "可用磁盘或内存不足", true)
 		notify(c, 13, "可用磁盘或内存不足")
 	}
-	if !h.Warming && !maint && !c.Stopped && c.Heal.Wifi && !h.Session && !h.Online && reachable == 0 && timers.DownSince > 0 && now-timers.DownSince >= 15 && !wlanActive.Load() && allowed("wifi", 120) && wlanActive.CompareAndSwap(false, true) {
-		age := now - timers.DownSince
-		reset := age >= 1800 && allowed("wifi-reset", 1800)
-		go recoverWiFi(c, age, reset)
+	kind := recoveryKind(internet, h.FRP, hosts)
+	if reachable > 0 {
+		kind = ""
 	}
+	h.assess(c, now, threshold, kind, h.Warming || maint || c.Stopped || h.Session || incomplete || time.Since(started) > 30*time.Second)
 
 	reboot := false
 	if !h.Warming || maint || c.Stopped {
@@ -667,6 +692,9 @@ func measure() {
 	}
 	if timers.NetPause == 0 {
 		h.NetSince = displayTime(timers.Internet, now, h.Checked)
+	}
+	if protected(now) || wlanActive.Load() || reachable > 0 {
+		reboot = false
 	}
 	if prev := timers.Attempts["restart-request"]; prev > 0 && now >= prev && now-prev < 900 {
 		reboot = false
@@ -690,6 +718,8 @@ func measure() {
 	if health.Heartbeat > h.Heartbeat {
 		h.Heartbeat = health.Heartbeat
 	}
+	h.sampled = started
+	h.rdpVerified = reachable > 0
 	health = h
 	b, _ := json.Marshal(timers)
 	atomic("data/timers.json", b)

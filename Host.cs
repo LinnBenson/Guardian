@@ -7,9 +7,9 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 [assembly: System.Reflection.AssemblyProduct("Guardian")]
 [assembly: System.Reflection.AssemblyTitle("Guardian")]
-[assembly: System.Reflection.AssemblyVersion("1.0.2.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.0.2.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.0.2")]
+[assembly: System.Reflection.AssemblyVersion("1.1.2.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.2.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.1.2")]
 class Guardian : Form {
  [DllImport("user32.dll")] static extern bool ReleaseCapture();
  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr a,IntPtr b);
@@ -26,6 +26,10 @@ class Guardian : Form {
  }
  [STAThread] static void Main(){
  bool auto=Array.IndexOf(Environment.GetCommandLineArgs(),"--auto")>=0;
+ if(auto){
+  var marker=Path.Combine(Application.StartupPath,"data","upgrading");
+  if(File.Exists(marker)&&DateTime.UtcNow-File.GetLastWriteTimeUtc(marker)<TimeSpan.FromMinutes(10))return;
+ }
  if(auto&&File.Exists(exitPath)&&File.ReadAllText(exitPath)==SessionKey())return;
  if(!auto&&File.Exists(exitPath))File.Delete(exitPath);
  SetProcessDPIAware();Application.EnableVisualStyles();bool first;using(var gate=new System.Threading.Mutex(true,@"Local\GuardianFRP.UI",out first)){if(!first){if(auto)return;new System.Threading.EventWaitHandle(false,System.Threading.EventResetMode.AutoReset,@"Local\GuardianFRP.Show").Set();return;}Application.Run(new Guardian());}}
@@ -41,6 +45,13 @@ class Guardian : Form {
  if(discovering||(DateTime.UtcNow-lastDiscovery).TotalSeconds<55)return;
  discovering=true;lastDiscovery=DateTime.UtcNow;
  try{await System.Threading.Tasks.Task.Run(()=>PortProxy.Discover(data));}finally{discovering=false;}
+ }
+ async void DesktopWifi(string name){
+  await queue.WaitAsync();
+  try{
+   var result=await System.Threading.Tasks.Task.Run(()=>UserWifi.Request(name));
+   if(!IsDisposed)web.CoreWebView2.PostWebMessageAsJson(result);
+  }finally{queue.Release();}
  }
  async void NativePorts(string request){
  await proxyLock.WaitAsync();
@@ -122,6 +133,7 @@ class Guardian : Form {
  string url=new Uri(Path.Combine(Application.StartupPath,"index.html")).AbsoluteUri;
  c.Settings.AreBrowserAcceleratorKeysEnabled=false;c.NavigationStarting+=(o,n)=>{if(n.Uri!=url)n.Cancel=true;};
  c.WebMessageReceived+=(o,n)=>{if(n.Source!=url)return;string message=n.TryGetWebMessageAsString();
+ if(message.StartsWith("userWifi:")){DesktopWifi(message.Substring(9));return;}
  if(message.StartsWith("ports:")){NativePorts(message.Substring(6));return;}
  if(message.StartsWith("rpc:")){Talk(message.Substring(4));return;}
  int edge;

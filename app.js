@@ -101,8 +101,49 @@ const pressed=new Set()
 document.addEventListener('pointerdown',e=>pressed.add(e.pointerId),true)
 for(const type of ['pointerup','pointercancel'])document.addEventListener(type,e=>pressed.delete(e.pointerId),true)
 window.addEventListener('blur',()=>pressed.clear())
+let userWifi={names:[]},sharing=null
+function refreshNetworks(){
+ host?.postMessage('userWifi:')
+ rpc('wifi')
+}
+function connectNetwork(i){
+ const name=data.wifi?.[i],previous=live.wireless?.Current
+ if(!name||!previous||name===previous||waiting||live.switching)return
+ const message='<p>从「'+esc(previous)+'」切换到「'+esc(name)+'」。远程桌面可能短暂中断。</p><p>后台将验证目标 Wi-Fi 的互联网连接和原本可用的远程入口，失败时尝试返回原网络。原热点不可用时可能无法回退。此操作不会改变优先级。</p>'
+ modal('确认切换 Wi-Fi',message,()=>{
+  rpc('wifiConnect',{name,previous,data:{rev:data.rev}})
+ },'确认切换')
+}
+function shareNetwork(i){
+ const name=userWifi.names[i]
+ if(!name||sharing||waiting)return
+ if(!data.wifi?.includes(name)&&data.wifi?.length>=32)return toast('最多添加 32 个网络')
+ modal('共享 Wi-Fi 配置','<p>将「'+esc(name)+'」设为本机所有用户可用，并加入连接优先级。其他账户也能使用此网络，移出优先级后仍会共享。</p>',()=>{
+  const request=sharing={name,confirmed:false}
+  setTimeout(()=>{
+   if(sharing!==request)return
+   sharing=null;root.inert=waiting
+   toast(request.confirmed?'已共享，后台尚未确认，请刷新后检查优先级':'共享超时，请刷新检查网络配置')
+  },35000)
+  root.inert=true
+  host.postMessage('userWifi:'+name)
+ },'共享并添加')
+}
 function update(v){
  if(!v||typeof v!=='object')return
+ if(v.userWifi){
+  userWifi={names:v.names||[],problem:v.problem}
+  if(v.problem){
+   sharing=null;root.inert=waiting
+   toast(v.problem)
+  }else if(v.shared){
+   // 服务异步刷新。只在回读到同名配置后写入优先级。
+   if(sharing?.name===v.shared)sharing.confirmed=true
+   rpc('wifi')
+  }
+  if(connected&&!pressed.size&&!dlg.open&&!order.busy())render(true)
+  return
+ }
  if(v.replyTo==='get'&&(pressed.size||pendingEdit))return
  if(v.portProxy){
  sysBusy=false;sysError=v.error||''
@@ -126,6 +167,7 @@ function update(v){
  pendingEdit=null;originalConfig=structuredClone(v.config)
  waiting=false;root.inert=false;connected=true
  let restore=order.remember(),find=data?.find
+ if(live.manualWifi?.Active&&v.manualWifi?.Finished&&!v.manualWifi.Active)toast(v.manualWifi.Message)
  live=v;data=v.config;if(data.heal.windows&&data.heal.wsl&&Object.keys(live.ports||{}).length)host.postMessage("discover");data.logs=v.logs||[];data.find=find
  data.nodes.forEach(n=>{n.code=n.name.slice(0,2);n.ms=state(n).MS||'—'})
  selected=Math.min(selected,Math.max(0,nodes().length-1))
@@ -134,6 +176,18 @@ function update(v){
  host.postMessage(!data.opts[1]?'autoOff':data.opts[2]?'autoHide':'autoShow')
  host.postMessage(data.opts[4]?'remember':'forget')
  render(polling);restore()
+ if(sharing){
+  root.inert=true
+  if(sharing.confirmed&&live.wireless?.Profiles?.includes(sharing.name)){
+   const name=sharing.name
+   sharing=null;root.inert=false
+   if(!data.wifi?.includes(name)){
+    if(data.wifi?.length>=32)return toast('已共享，优先列表已满')
+    ;(data.wifi??=[]).push(name)
+    save();render()
+   }
+  }
+ }
 }
 function desktop(){
  const h=live.health
@@ -196,7 +250,7 @@ function filterButton(action,label,on){return '<button class="filterToggle" aria
 function all(){return '<article><div class="head"><h2>全部隧道</h2><div class="push"></div>'+filterButton('problems','只看异常',problemsOnly)+search()+btn(nodes().length?'rule':'new',Plus,'添加',nodes().length?'添加隧道':'添加节点','primary')+'</div>'+order.filters(nodes(),esc)+table(true)+'</article>'}
 function logs(){return '<article><div class="head"><h2>连接日志</h2><div class="push"></div>'+filterButton('warnings','只看告警',warningsOnly)+search()+btn('export',Download,'导出日志','导出','outline')+'</div><div class="logs labels"><span>时间</span>状态<span>来源</span>事件</div><div class="scroll">'+data.logs.map(([t,n,m,w])=>'<div class="logs" data-warn="'+!!w+'" data-find="'+esc([t,n,m].join(' '))+'"><span>'+esc(t)+'</span><b class="tile '+(w?'warn':'c1')+'">'+icon(w?TriangleAlert:CheckCircle2)+'</b><span>'+esc(n)+'</span>'+esc(m)+'</div>').join('')+'</div></article>'}
 const prefs=['常规','连接恢复','通知','Wi-Fi 信息','关于'],items=['开机启动 frpc','登录后显示托盘图标','启动时最小化','关闭窗口时收至托盘','记住窗口尺寸','日志保留','断线自动重连','frpc 异常退出后重启','隧道健康检查','检测间隔','全部远程入口失联后重启电脑','持续断网后重启电脑','Telegram 通知','节点离线','连接恢复','电脑重启']
-function settings(){return '<section><h3>设置</h3>'+prefs.map((s,k)=>k===1?"":btn('pref'+k,[SlidersHorizontal,RefreshCw,Bell,Wifi,Info][k],s,s,group===k?'selected':'')).join('')+'</section><article><div class="head"><h2>'+prefs[group]+'</h2><div class="push"></div>'+(group===4?'':'<small>自动保存</small>')+'</div><div class="scroll">'+(group===4?about():group===3?wifiPanel(data,live,btn,esc,option):'')+items.map((s,i)=>{if(i===0||Math.floor(i/6)!==group)return '';let v=data.opts[i];return '<div class="option"><b class="tile c'+i%3+'">'+icon([Power,Box,Minus,X,Monitor,History,RefreshCw,RotateCcw,Activity,Clock,CloudOff,Globe,Bell,TriangleAlert,CheckCircle2,Power][i])+'</b>'+s+'<div class="push"></div>'+(typeof v==='boolean'?'<button role="switch" aria-label="'+s+'" aria-checked="'+v+'" data-a="opt'+i+'"></button>':'<select data-opt="'+i+'">'+(i===5?['3 天','7 天','30 天']:i===9?['15 秒','30 秒','60 秒']:['关闭','1 小时','2 小时','6 小时','24 小时']).map(o=>'<option '+(o===v?'selected':'')+'>'+o+'</option>').join('')+'</select>')+'</div>'+(i===12?'<div class="option">'+btn('credentials',Pencil,'配置','配置令牌与外部监测','outline')+btn('test',Bell,'测试','发送测试','outline')+'</div>':'')}).join('')+'</div></article>'}
+function settings(){return '<section><h3>设置</h3>'+prefs.map((s,k)=>k===1?"":btn('pref'+k,[SlidersHorizontal,RefreshCw,Bell,Wifi,Info][k],s,s,group===k?'selected':'')).join('')+'</section><article><div class="head"><h2>'+prefs[group]+'</h2><div class="push"></div>'+(group===4?'':'<small>自动保存</small>')+'</div><div class="scroll">'+(group===4?about():group===3?wifiPanel(data,live,btn,esc,option,userWifi):'')+items.map((s,i)=>{if(i===0||Math.floor(i/6)!==group)return '';let v=data.opts[i];return '<div class="option"><b class="tile c'+i%3+'">'+icon([Power,Box,Minus,X,Monitor,History,RefreshCw,RotateCcw,Activity,Clock,CloudOff,Globe,Bell,TriangleAlert,CheckCircle2,Power][i])+'</b>'+s+'<div class="push"></div>'+(typeof v==='boolean'?'<button role="switch" aria-label="'+s+'" aria-checked="'+v+'" data-a="opt'+i+'"></button>':'<select data-opt="'+i+'">'+(i===5?['3 天','7 天','30 天']:i===9?['15 秒','30 秒','60 秒']:['关闭','1 小时','2 小时','6 小时','24 小时']).map(o=>'<option '+(o===v?'selected':'')+'>'+o+'</option>').join('')+'</select>')+'</div>'+(i===12?'<div class="option">'+btn('credentials',Pencil,'配置','配置令牌与外部监测','outline')+btn('test',Bell,'测试','发送测试','outline')+'</div>':'')}).join('')+'</div></article>'}
 
 function modal(title,body,fn,label='保存',restore){
  dlg.innerHTML='<form><h3>'+esc(title)+btn('cancel',X,'取消')+'</h3>'+body+'<output></output><div class="end">'+btn('cancel',X,'取消','取消','outline')+'<button class="primary">'+label+'</button></div></form>'
@@ -387,8 +441,10 @@ function act(a){
  }
  else if(a.startsWith('nav')){tab=p;if(p===3)pane=0;if(p===2&&systemMode){nativePort();rpc('ports')}}
  else if(a.startsWith('sel'))selected=p
- else if(a.startsWith('pref')){group=p;if(p===3)rpc('wifi')}
- else if(a==='wifiRefresh'){rpc('wifi');toast('正在刷新 Windows 网络');return}
+ else if(a.startsWith('pref')){group=p;if(p===3)refreshNetworks()}
+ else if(a.startsWith('wifiConnect'))return connectNetwork(p)
+ else if(a.startsWith('wifiShare'))return shareNetwork(p)
+ else if(a==='wifiRefresh'){refreshNetworks();toast('正在刷新 Windows 网络');return}
  else if(a.startsWith('wifi'))editWifi(data,live,a,p,toast)
  else if(a.startsWith('opt')){if(p===12&&!live.telegram&&!data.opts[p])return credentials();data.opts[p]=!data.opts[p];if(p===4)host?.postMessage(data.opts[p]?'remember':'forget')}
  else if(a.startsWith('mod'))return ruleForm(p,j)

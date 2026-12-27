@@ -1,4 +1,4 @@
-﻿# In-place updates retain the original directory, service identity and task settings.
+﻿# 原地升级保留目录和服务身份，恢复任务在升级期间通过独占锁避让。
 function Read-GuardianStatus([string]$EnginePath) {
  $proc=[Diagnostics.Process]::new()
  try {
@@ -58,7 +58,7 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
  $dataDir=Join-Path $dir 'data'
  $marker=Join-Path $dataDir 'upgrading'
  $backup=Join-Path $dataDir ('update-'+[guid]::NewGuid().ToString('N'))
- $files=@('Guardian.exe','Guardian.Engine.exe','app.js','style.css','index.html','icon.png','icon.ico','network.ps1','frpc.exe','frp-LICENSE.txt','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')
+ $files=Get-GuardianFiles
  foreach($path in @($dir,$dataDir,"$dataDir\settings.bin","$dataDir\settings.good") + @($files|ForEach-Object {Join-Path $dir $_})){
   if((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'CHECK unexpected link'}
  }
@@ -67,7 +67,12 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
  if($service.State -ne 'Running'){throw 'CHECK start Guardian before updating'}
  $before=Read-GuardianStatus $bin
  if(!$before.health.Checked -or ([DateTimeOffset]::UtcNow.ToUnixTimeSeconds()-$before.health.Checked -gt 180) -or ($before.health.Session -and !$AllowRemoteUpgrade) -or $before.maintenance -or !$before.mirror -or $before.switching){throw 'CHECK active session, maintenance or configuration'}
- $enabled=@()
+ $previous='A'
+ if(Test-Path -LiteralPath "$dataDir\release-slot"){
+  $previous=[IO.File]::ReadAllText("$dataDir\release-slot")
+  if($previous -cnotin 'A','B'){throw 'CHECK release slot'}
+ }
+ $next=if($previous -eq 'A'){'B'}else{'A'}
  $apps=@(Get-Process -Name Guardian -ErrorAction SilentlyContinue|Where-Object {$_.Path -eq $ui})
  $saved=@()
  $safe=$true
@@ -77,13 +82,13 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
  try {
   $markerHandle.SetLength(0)
   [void][IO.Directory]::CreateDirectory($backup)
-  foreach($taskName in 'GuardianFRP Recovery','GuardianFRP Desktop'){
-   $taskInfo=Get-ScheduledTask -TaskName $taskName
-   if($taskInfo.State -ne 'Disabled'){
-    Disable-ScheduledTask -TaskName $taskName|Out-Null
-    $enabled+=$taskName
-   }
+  if(!(Test-Path -LiteralPath "$dataDir\release-slot")){
+   Save-GuardianSlot $dir $dir $previous
+   Set-GuardianSlot $dir $previous
   }
+  Save-GuardianSlot $dir $source $next
+  $oldTask=Get-ScheduledTask -TaskName 'GuardianFRP Recovery' -ErrorAction SilentlyContinue
+  if(!$oldTask -or $oldTask.State -ne 'Disabled'){Register-GuardianRecovery $dir}
   $before=Read-GuardianStatus $bin
   if(!$before.health.Checked -or ($before.health.Session -and !$AllowRemoteUpgrade) -or $before.maintenance -or $before.switching){throw 'CHECK recovery busy'}
   $apps|Stop-Process -Force
@@ -98,8 +103,11 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
     $saved+=$name
    }
   }
+  Set-GuardianSlot $dir $next
   $changed=$true
-  foreach($name in $files){Copy-GuardianFile "$source\$name" "$dir\$name"}
+  foreach($name in $files){
+   Install-GuardianFile "$dataDir\release-$next\$name" "$dir\$name" "$backup\$name.replaced"
+  }
   Start-Service -Name GuardianFRP
   Wait-GuardianReady $bin $before
  } catch {
@@ -107,6 +115,7 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
   if($stopped){
    $safe=$false
    if($changed){
+    Set-GuardianSlot $dir $previous
     Stop-Service -Name GuardianFRP
     foreach($name in $saved){Copy-GuardianFile "$backup\$name" "$dir\$name"}
    }
@@ -117,8 +126,8 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
   throw $failure
  } finally {
   $markerHandle.Dispose()
-  Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue
-  foreach($taskName in $enabled){Enable-ScheduledTask -TaskName $taskName -ErrorAction Continue|Out-Null}
+  if($safe){Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue}
+
   if($safe -and $stopped){Refresh-GuardianDiagnosis}
   if($apps.Count){Start-Process -FilePath $ui -WorkingDirectory $dir -WindowStyle Normal}
   if($safe -and (Split-Path -Parent $backup) -eq $dataDir -and (Split-Path -Leaf $backup) -match '^update-[0-9a-f]{32}$'){

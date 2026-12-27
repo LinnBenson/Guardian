@@ -20,6 +20,9 @@ export function auditRows(data,live,esc,btn,Copy){
  const text=typeof v==='boolean'?v?'正常':'需关注':v
  return '<div class="'+(warn||v===false?'warn':'')+'"><span>'+label+'</span><b title="'+esc(text)+'">'+esc(text)+'</b></div>'
  }).join('')+'</div>'
+ const saved=live.wireless?.Profiles||[],configured=data.wifi?.length?data.wifi:saved
+ const usable=configured.filter(n=>saved.includes(n)).length
+ const healthy=new Set(rdp.filter(r=>r.ok).map(r=>r.ip)).size
  const conflict=d.Conflict&&!['unknown','clear'].includes(d.Conflict)
  return group('服务与保活',[
  ['后台服务',h.Warming?'启动保护中':'已响应'],['开机启动',h.Auto],['服务权限',h.Admin],['配置恢复副本',live.mirror??'待检查'],
@@ -31,6 +34,11 @@ export function auditRows(data,live,esc,btn,Copy){
  group('网络诊断'+(d.Checked?'　'+time(d.Checked):''),[
  ['物理网卡',state(d.Card)],['默认网关',state(d.Gateway)],['DNS 解析',state(d.DNS),d.DNS==='failed'],['互联网',h.Online],['Wi-Fi',h.Wifi?'已连接':'未使用或未连接'],['当前 IP 冲突',state(d.Conflict),conflict],
  ['本机地址',h.IP||'无'],...(d.Event?[['历史冲突 · '+d.EventTime,d.Peer||'未记录对端']]:[])
+ ])+group('无人值守保障',[
+ ['公网 TLS 检测',h.Public?'已通过':'未通过',!h.Public],['FRP 控制端口',h.Control?'可达':data.stopped?'已停用':'未确认'],['FRP 业务验证',data.stopped?'已停用':h.FRP?'至少一个节点通过':'未通过'],
+ ['独立 RDP 地址',healthy+' 个可用',healthy<2],['服务可用 Wi-Fi',usable+' / '+configured.length,usable<configured.length||usable<2],
+ ['网络恢复',h.Recovery||'检查中'],['网卡节能',d.Power==='enabled'?'允许系统关闭':d.Power==='disabled'?'未启用':d.Power==='error'?'设备查询失败':d.Power==='unsupported'?'驱动不支持':'未确认',d.Power==='enabled'],
+ ['外部心跳',live.heartbeat?'已配置':'未配置'],['程序副本',state(d.Standby),d.Standby!=='ok']
  ])+group('重启保护',[
  ['策略状态',data.stopped||data.until?'已暂停':h.Pending?'等待最终复检':h.Blocked?'等待稳定恢复':h.Cooldown?'冷却 '+Math.ceil(h.Cooldown/60)+' 分钟':h.Session?'会话保护':data.opts[10]==='关闭'&&data.opts[11]==='关闭'?'已关闭':'监测中'],
  ['所有 RDP 失联 · '+data.opts[10],since(h.RemoteSince)],['互联网断开 · '+data.opts[11],since(h.NetSince)],['睡眠策略',h.Sleep||'待检查'],['后台私有内存',h.Resources?.MB?h.Resources.MB+' MB':'待检查',h.Resources?.Warning],['后台句柄 / 线程',h.Resources?h.Resources.Handles+' / '+h.Resources.Threads:'待检查',h.Resources?.Warning],['磁盘可用超过 1 GB',h.Disk],['内存使用低于 95%',h.Memory],['来电开机','需在 BIOS 确认']

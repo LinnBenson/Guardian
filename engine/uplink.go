@@ -273,7 +273,10 @@ func applyMetrics(cards []adapter, leases map[string]metricLease, plan map[strin
 		if !needed && !found || needed && value == a.Metric {
 			continue
 		}
-		if !linkAllowed(c.Rev) || remoteSession() {
+		lock.Lock()
+		hold := health.Guarded || protected(policyNow()) || wlanActive.Load()
+		lock.Unlock()
+		if hold || !linkAllowed(c.Rev) || remoteSession() {
 			return false
 		}
 		if needed {
@@ -319,6 +322,7 @@ func monitorLinks() {
 		leases = map[string]metricLease{}
 	}
 	var lastRadio time.Time
+	var fallback failureWindow
 	for {
 		lock.Lock()
 		c := cfg
@@ -337,8 +341,12 @@ func monitorLinks() {
 				if c.Heal.Wired {
 					plan, status.Wired = metricPlan(cards, leases, internetOn)
 					if status.Wired == "有线不可用 · Wi-Fi 备用" {
-						time.Sleep(2 * time.Second)
-						plan, status.Wired = metricPlan(cards, leases, internetOn)
+						if !fallback.observe(fmt.Sprint(plan), policyNow(), 3, 45) {
+							plan = nil
+							status.Wired = "有线波动 · 等待复检"
+						}
+					} else {
+						fallback = failureWindow{}
 					}
 				}
 				if !applyMetrics(cards, leases, plan, c) {

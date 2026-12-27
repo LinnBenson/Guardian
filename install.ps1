@@ -18,6 +18,8 @@ function ImportSettings($obj){
  Ensure ($proc.WaitForExit(30000) -and $proc.ExitCode -eq 0) 'frpc verify'
 }
 . "$PSScriptRoot\upgrade.ps1"
+. "$PSScriptRoot\tasks.ps1"
+. "$PSScriptRoot\rescue.ps1"
 function QueryStatus{try {Read-GuardianStatus $engine}catch{return $null}}
 try{
  [Console]::OutputEncoding=[Text.Encoding]::UTF8
@@ -65,7 +67,8 @@ try{
  New-Service -Name $svc -BinaryPathName ('"'+$engine+'"') -DisplayName 'Guardian' -StartupType Manual -Description 'Guardian 节点、隧道和远程桌面可用性监测'|Out-Null
  $created=$true
  Native sc.exe @('failure',$svc,'reset=','86400','actions=','restart/5000/restart/20000/restart/60000')
- . "$PSScriptRoot\tasks.ps1"
+ Save-GuardianSlot $root $root A
+ Set-GuardianSlot $root A
  Register-GuardianTasks $root
  Set-Service $svc -StartupType Automatic
  Start-Service $svc

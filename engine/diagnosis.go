@@ -10,6 +10,7 @@ import (
 )
 
 type Diagnosis struct {
+	Power, Standby                                                      string
 	Checked                                                             int64
 	Card, Gateway, DNS, Task, Desktop, Conflict, Event, EventTime, Peer string
 	Failed                                                              bool
@@ -46,9 +47,22 @@ function TaskState($name){
  }catch{return 'unknown'}
 }
 $r=@{Task=TaskState 'GuardianFRP Recovery';Desktop=TaskState 'GuardianFRP Desktop';Card='unknown';Gateway='unknown';DNS='unknown';Conflict='unknown'}
+if(Test-Path -LiteralPath 'data\program-check'){
+ if((Get-Item -LiteralPath 'data\program-check').LastWriteTime -gt (Get-Date).AddMinutes(-40)){$r.Standby='ok'}else{$r.Standby='late'}
+}
 try{
  $cards=@(Get-NetAdapter -Physical|Where-Object Status -eq 'Up')
  if($cards.Count){$r.Card='ok'}else{$r.Card='down'}
+ $states=@(foreach($card in $cards){
+  try{
+   $pm=Get-NetAdapterPowerManagement -Name ([WildcardPattern]::Escape($card.Name)) -ErrorAction Stop
+   if($null -ne $pm.AllowComputerToTurnOffDevice){[string]$pm.AllowComputerToTurnOffDevice}else{'Unknown'}
+  }catch{'Error'}
+ })
+ if($states -contains 'Enabled'){$r.Power='enabled'}
+ elseif($states -contains 'Error'){$r.Power='error'}
+ elseif($states -contains 'Disabled'){$r.Power='disabled'}
+ elseif($states -contains 'Unsupported' -or $states -contains 'NotSupported'){$r.Power='unsupported'}
  $ips=@(Get-NetIPAddress -AddressFamily IPv4)
  $dup=@($ips|Where-Object AddressState -eq 'Duplicate')
  if($dup.Count){$r.Conflict=$dup[0].IPAddress}else{$r.Conflict='clear'}
@@ -73,7 +87,9 @@ try{
 }catch{}
 try{
  if(Resolve-DnsName www.microsoft.com -Type A -DnsOnly -QuickTimeout -ErrorAction Stop){$r.DNS='ok'}
-}catch{$r.DNS='failed'}
+ }catch{
+ try{if(Resolve-DnsName www.baidu.com -Type A -DnsOnly -QuickTimeout -ErrorAction Stop){$r.DNS='ok'}}catch{$r.DNS='failed'}
+ }
 $r|ConvertTo-Json -Compress
 `
 
@@ -90,6 +106,7 @@ func collectDiagnosis() Diagnosis {
 	return d
 }
 func diagnosticLoop() {
+	var dns failureWindow
 	for {
 		refreshWiFi()
 		d := collectDiagnosis()
@@ -97,7 +114,26 @@ func diagnosticLoop() {
 		old := diagnosis
 		diagnosis = d
 		c := cfg
+		kind := ""
+		if !d.Failed && d.DNS == "failed" && health.Public && c.Heal.Wifi && !c.Stopped && c.Until == 0 && !health.Session && !wlanActive.Load() {
+			kind = "dns"
+		}
+		flush := dns.observe(kind, policyNow(), 2, 45) && allowed("dns", 1800)
 		lock.Unlock()
+		if flush && !remoteSession() && linkAllowed(c.Rev) {
+			if system("ipconfig.exe", "/flushdns") == nil {
+				record("网络", "多个域名持续解析失败，已刷新 DNS 缓存，稍后复检", true)
+				time.AfterFunc(20*time.Second, requestDiagnosis)
+			} else {
+				record("网络", "DNS 缓存刷新失败", true)
+			}
+		} else if kind != "" && dns.Count < 2 {
+			time.AfterFunc(time.Minute, requestDiagnosis)
+		}
+		if !d.Failed && old.Checked != 0 && d.Task != old.Task && (d.Task == "disabled" || d.Task == "late" || d.Task == "unknown") {
+			record("体检", "后台恢复任务不可用或执行超时，请检查任务计划程序", true)
+			notify(c, 13, "后台恢复任务异常，请检查任务计划程序")
+		}
 		if d.Failed {
 			if !old.Failed {
 				record("体检", "系统诊断暂时不可用，稍后自动复查", true)

@@ -39,7 +39,7 @@ if($Mode -in 'metric','enable'){
  return
 }
 $cards=@(Get-NetAdapter -Physical | Where-Object {
- $_.Status -eq 'Up' -and ($_.NdisPhysicalMedium -in 1,9,'Native802_11','WirelessLan' -or $_.InterfaceDescription -match 'Wi-Fi|Wireless|802\.11')
+ $_.Status -eq 'Up' -and ($_.InterfaceType -eq 71 -or ($_.InterfaceType -ne 6 -and $_.NdisPhysicalMedium -in 1,9,'Native802_11','WirelessLan'))
 })
 if($cards.Count -ne 1){return}
 $card=$cards[0]
