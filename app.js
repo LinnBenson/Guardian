@@ -342,11 +342,11 @@ function systemPanel(){
  const report=live.ports?.[[r.kind,r.bind,r.port].join('|')]
  const valid=report&&report.Dest===r.dest&&report.To===r.to
  const status=valid?report.Status:(r.listening?'已监听':'检查中')
- const info=valid?[report.WSL,report.PID?'PID '+report.PID:'',status==='目标离线'?'入口已监听，目标 TCP 无响应':''].filter(Boolean).join(' · '):''
+ const info=valid?[report.WSL,report.Recovery,report.PID?'PID '+report.PID:'',status==='目标离线'?'入口已监听，目标 TCP 无响应':''].filter(Boolean).join(' · '):''
  const from=esc(addr(r.bind,r.port)),to=esc(addr(r.dest,r.to))
  return '<div class="line" data-find="'+from+' '+to+'"><div><b class="tile">'+icon(Cable)+'</b>'+esc(r.kind)+'</div><span title="'+from+'">'+from+'</span>'+icon(ArrowRight,16)+'<span title="'+to+'">'+to+(valid&&report.WSL?'<small class="wslTag">'+esc(report.WSL)+'</small>':'')+'</span><span title="'+esc(info)+'" class="'+(status==='正常'?'ok':'pending')+'">'+esc(status)+'</span><div>'+btn('sysCopy'+i,Copy,'复制监听地址')+btn('sysEdit'+i,Pencil,'编辑 Windows 转发')+btn('sysDel'+i,Trash2,'删除 Windows 转发')+'</div></div>'
  }).join('')
- return '<div class="grid"><div class="line labels"><span>类型</span><span>监听地址</span><span></span><span>转发目标</span><span>状态</span><span></span></div><div class="scroll">'+rows+'<div class="empty">'+icon(Cable,34)+(sysError?esc(sysError):!sysRules?'读取中…':rows?'没有匹配的规则':'暂无 Windows 规则')+'</div></div></div><div class="localNote">'+icon(Monitor,16)+'Windows PortProxy · TCP　'+(sysRules?.length??0)+' 条规则<div class="push"></div><button data-a="heal-windows" role="switch" aria-label="Windows 转发自愈" aria-checked="'+!!data.heal.windows+'"></button>自动修复 '+btn('sysFix',RefreshCw,'修复未监听的 Windows 入口','立即修复','outline')+'</div>'
+ return '<div class="grid"><div class="line labels"><span>类型</span><span>监听地址</span><span></span><span>转发目标</span><span>状态</span><span></span></div><div class="scroll">'+rows+'<div class="empty">'+icon(Cable,34)+(sysError?esc(sysError):!sysRules?'读取中…':rows?'没有匹配的规则':'暂无 Windows 规则')+'</div></div></div><div class="localNote">'+icon(Monitor,16)+'Windows PortProxy · TCP　'+(sysRules?.length??0)+' 条规则<div class="push"></div><button data-a="heal-windows" role="switch" aria-label="Windows 转发自愈" title="持续未监听时逐级重新应用、重建规则。目标可达且通过连接保护检查后，必要时重启 IP Helper，至少间隔 30 分钟。" aria-checked="'+!!data.heal.windows+'"></button>自动修复 '+btn('sysFix',RefreshCw,'修复未监听的 Windows 入口','立即修复','outline')+'</div>'
 }
 function nativeEditor(old){
  const ip=(title,key,v,ro=false)=>'<label>'+title+'<input name="'+key+'" required maxlength="48" value="'+esc(v)+'" '+(ro?'readonly':'')+'></label>'

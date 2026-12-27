@@ -415,7 +415,12 @@ func (service) Execute(_ []string, ch <-chan svc.ChangeRequest, status chan<- sv
 		case svc.Interrogate:
 			status <- running
 		case svc.Stop, svc.Shutdown:
-			status <- svc.Status{State: svc.StopPending, WaitHint: 10000}
+			status <- svc.Status{State: svc.StopPending, WaitHint: 30000}
+			lock.Lock()
+			exiting = true
+			lock.Unlock()
+			helperGate.Lock()
+			defer helperGate.Unlock()
 			lock.Lock()
 			for k := range workers {
 				stopWorker(k)

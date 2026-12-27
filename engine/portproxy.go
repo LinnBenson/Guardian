@@ -22,9 +22,9 @@ type proxyRule struct {
 }
 type proxyReport struct {
 	proxyRule
-	Status, WSL          string
-	PID                  int
-	Listening, Reachable bool
+	Status, WSL, Recovery string
+	PID                   int
+	Listening, Reachable  bool
 }
 type wslInfo struct{ ID, Name, IP string }
 type wslBinding struct {
@@ -33,11 +33,18 @@ type wslBinding struct {
 }
 
 var reports = map[string]proxyReport{}
-var wakePorts = make(chan bool, 1)
+
+// 刷新和手动修复独立合并，避免刷新吞掉手动请求。
+var wakePorts = make(chan struct{}, 1)
+var fixPorts = make(chan struct{}, 1)
 
 func portSignal(force bool) {
+	ch := wakePorts
+	if force {
+		ch = fixPorts
+	}
 	select {
-	case wakePorts <- force:
+	case ch <- struct{}{}:
 	default:
 	}
 }
@@ -76,16 +83,30 @@ func readKind(mode string) (map[string]proxyRule, error) {
 	return rules, nil
 }
 func tcpOwners() (map[string]int, error) {
-	out, e := winOutput("netstat.exe", "-ano", "-p", "tcp")
+	raw, e := proxyTCP()
 	if e != nil {
 		return nil, e
+	}
+	owners := listenerOwners(raw)
+	if len(owners) == 0 {
+		return nil, fmt.Errorf("未取得 TCP 监听表")
+	}
+	return owners, nil
+}
+func proxyTCP() (string, error) {
+	out, e := winOutput("netstat.exe", "-ano", "-p", "tcp")
+	if e != nil {
+		return "", e
 	}
 	v, e := winOutput("netstat.exe", "-ano", "-p", "tcpv6")
 	if e != nil {
-		return nil, e
+		return "", e
 	}
+	return out + "\n" + v, nil
+}
+func listenerOwners(raw string) map[string]int {
 	owners := map[string]int{}
-	for _, l := range strings.Split(out+"\n"+v, "\n") {
+	for _, l := range strings.Split(raw, "\n") {
 		f := strings.Fields(l)
 		if len(f) != 5 || f[0] != "TCP" || (f[2] != "0.0.0.0:0" && f[2] != "[::]:0") {
 			continue
@@ -94,7 +115,7 @@ func tcpOwners() (map[string]int, error) {
 			owners[f[1]] = pid
 		}
 	}
-	return owners, nil
+	return owners
 }
 func helperPID(start bool) int {
 	m, e := mgr.Connect()
@@ -113,10 +134,15 @@ func helperPID(start bool) int {
 	}
 	if start && q.State == svc.Stopped {
 		if h.Start() == nil {
-			record("端口转发", "已启动 IP Helper 服务", false)
 			time.Sleep(time.Second)
-			q, _ = h.Query()
+			q, e = h.Query()
+			if e == nil && q.State == svc.Running {
+				record("端口转发", "已启动 IP Helper 服务", false)
+			}
 		}
+	}
+	if e != nil || q.State != svc.Running {
+		return 0
 	}
 	return int(q.ProcessId)
 }
@@ -191,7 +217,8 @@ func restorePending() bool {
 	default:
 		return false
 	}
-	for i := 0; i < 3; i++ {
+	// 最后一次添加也必须回读，避免误报失败或遗留恢复文件。
+	for i := 0; i <= 3; i++ {
 		current, e := readKind(r.Kind)
 		if e != nil {
 			return false
@@ -202,35 +229,70 @@ func restorePending() bool {
 			}
 			return os.Remove(journal) == nil
 		}
+		if i == 3 {
+			break
+		}
 		system("netsh.exe", "interface", "portproxy", "add", r.Kind, "listenaddress="+r.Bind, "listenport="+strconv.Itoa(r.Port), "connectaddress="+r.Dest, "connectport="+strconv.Itoa(r.To), "protocol=tcp")
 		time.Sleep(300 * time.Millisecond)
 	}
 	return false
 }
-func rebindMissing(r proxyRule, helper int, ips map[string]bool) bool {
-	if !restorePending() || remoteSession() {
-		return false
-	}
-	owners, e := tcpOwners()
-	if e != nil || classify(r, owners, helper, ips).Status != "未监听" {
+func rebindMissing(r proxyRule, helper int, manual bool) bool {
+	// 未完成的事务由巡检统一恢复，不在每条规则内重复尝试。
+	if _, err := os.Stat(journal); !os.IsNotExist(err) {
 		return false
 	}
 	current, e := readKind(r.Kind)
 	if e != nil || current[r.key()] != r {
 		return false
 	}
+	ips, e := localAddresses()
+	if e != nil {
+		return false
+	}
+	raw, e := proxyTCP()
+	if e != nil || activeProxyTCP(raw, map[string]proxyRule{r.key(): r}, -1) {
+		return false
+	}
+	owners := listenerOwners(raw)
+	if len(owners) == 0 || classify(r, owners, helper, ips).Status != "未监听" || helperPID(false) != helper || remoteSession() || upgrading() {
+		return false
+	}
+	enabled, _, paused := currentPolicy()
+	if paused || (!enabled && !manual) {
+		return false
+	}
 	b, _ := json.Marshal(r)
 	if atomic(journal, b) != nil {
 		return false
 	}
-	system("netsh.exe", "interface", "portproxy", "delete", r.Kind, "listenaddress="+r.Bind, "listenport="+strconv.Itoa(r.Port), "protocol=tcp")
+	deleteErr := system("netsh.exe", "interface", "portproxy", "delete", r.Kind, "listenaddress="+r.Bind, "listenport="+strconv.Itoa(r.Port), "protocol=tcp")
 	time.Sleep(500 * time.Millisecond)
 	if !restorePending() {
 		record("端口转发", addr(r.Bind, r.Port)+" 待恢复原规则，将继续重试", true)
 		return false
 	}
 	result, e := readKind(r.Kind)
-	return e == nil && result[r.key()] == r
+	return deleteErr == nil && e == nil && result[r.key()] == r
+}
+func recheckRule(r proxyRule, helper int, ips map[string]bool, owners map[string]int, manual bool) (proxyReport, map[string]int) {
+	time.Sleep(350 * time.Millisecond)
+	latest, err := tcpOwners()
+	if err != nil {
+		return proxyReport{proxyRule: r, Status: "等待复检"}, owners
+	}
+	s := classify(r, latest, helper, ips)
+	// 自动修复关闭时，手动请求仍可完成一次原有的单条重建。
+	if manual && s.Status == "未监听" {
+		_, _, hold := currentPolicy()
+		if !hold && rebindMissing(r, helper, true) {
+			s, latest = recheckRule(r, helper, ips, latest, false)
+			if !s.Listening {
+				s.Recovery = "已重建，等待复检"
+			}
+		}
+	}
+	return s, latest
 }
 func readWSL() []wslInfo {
 	const path = "admin-profile/wsl.json"
@@ -290,7 +352,10 @@ func watchPorts() {
 		links = map[string]wslBinding{}
 	}
 	last := map[string]time.Time{}
-	miss := map[string]int{}
+	plan := portPlan{}
+	held := map[string]proxyRule{}
+	var previousPID int
+	var verify map[string]proxyReport
 	force := false
 	firstScan := true
 	for {
@@ -298,29 +363,30 @@ func watchPorts() {
 		if !paused {
 			restorePending()
 		}
-		rules := map[string]proxyRule{}
-		valid := true
-		for _, k := range []string{"v4tov4", "v4tov6", "v6tov4", "v6tov6"} {
-			list, e := readKind(k)
-			if e != nil {
-				valid = false
-				break
-			}
-			for id, r := range list {
-				rules[id] = r
-			}
-		}
-		if valid {
-			fix := (auto || force) && !paused && len(rules) > 0
+		rules, err := allProxyRules()
+		complete := false
+		if err == nil {
+			fix := (auto || force) && !paused && len(rules) > 0 && verify == nil
 			helper := helperPID(fix)
-			owners, e := tcpOwners()
-			if e == nil {
-				all, _ := net.InterfaceAddrs()
-				ips := map[string]bool{}
-				for _, a := range all {
-					ip, _, _ := net.ParseCIDR(a.String())
-					ips[ip.String()] = true
+			if previousPID != helper {
+				clear(plan)
+				previousPID = helper
+			}
+			for id, r := range held {
+				if rules[id] != r {
+					delete(held, id)
 				}
+			}
+			owners, e := tcpOwners()
+			ips, ipErr := localAddresses()
+			if e == nil && ipErr == nil {
+				complete = true
+				for id := range plan {
+					if _, exists := rules[id]; !exists {
+						delete(plan, id)
+					}
+				}
+				candidates := map[string]proxyRule{}
 				ws := readWSL()
 				next := map[string]proxyReport{}
 				attempted := map[string]bool{}
@@ -339,56 +405,61 @@ func watchPorts() {
 						changed = true
 					}
 					s.WSL = link.Name
-					if s.Status == "未监听" {
-						miss[id]++
-					} else {
-						miss[id] = 0
-					}
 					move := follow && target != "" && target != r.Dest
-					rebind := s.Status == "未监听" && (force || miss[id] >= 2)
-					if fix && helper > 0 && (move || rebind) && (s.Status == "未监听" || s.Listening) && (force || time.Since(last[id]) > 3*time.Minute) {
+					blocked := holdRecovery(held, s, force)
+					if blocked {
+						s.Recovery = "服务重启后仍未监听，自动修复已暂停，可手动重试"
+					}
+					stage := plan.step(s, time.Now(), fix && !move && helper > 0 && !blocked, force)
+					if stage == restartHelper {
+						candidates[id] = r
+					}
+					if stage == observeOnly && plan[id].next != observeOnly {
+						s.Recovery = "等待下一轮复检"
+					}
+					canMove := move && (s.Listening || s.Status == "未监听") && (force || time.Since(last[id]) > 3*time.Minute)
+					if fix && helper > 0 && (canMove || stage == applyRule || stage == rebuildRule) {
 						enabled, tracking, maintenance := currentPolicy()
-						if !maintenance && (enabled || force) && (!move || tracking) {
-							desired := r
-							if move {
-								desired.Dest = target
-							}
-							if classify(desired, owners, helper, ips).Status != "转发循环" && (!move || !remoteSession()) {
-								last[id] = time.Now()
+						desired := r
+						if move {
+							desired.Dest = target
+						}
+						if !maintenance && (enabled || force) && (!move || tracking) && classify(desired, owners, helper, ips).Status != "转发循环" {
+							if (move || stage == rebuildRule) && remoteSession() {
+								s.Recovery = "远程会话保护中"
+							} else {
 								attempted[id] = true
-								if setProxy(r, desired) {
+								var ok bool
+								action := "重新应用"
+								if stage == rebuildRule {
+									action = "重建"
+									ok = rebindMissing(r, helper, force)
+								} else {
+									ok = setProxy(r, desired)
+								}
+								if move {
+									last[id] = time.Now()
+								} else {
+									plan.advance(r, stage, ok, time.Now())
+								}
+								if ok {
 									if move {
 										record("端口转发", fmt.Sprintf("%s · %d 目标已更新为 %s", link.Name, r.Port, target), false)
 										link.IP = target
 										links[id] = link
 										changed = true
 									}
-									r = desired
-									time.Sleep(350 * time.Millisecond)
-									if latest, e := tcpOwners(); e == nil {
-										owners = latest
-									}
-									s = classify(r, owners, helper, ips)
-									if rebind && !move && s.Status == "未监听" {
-										_, _, hold := currentPolicy()
-										if !hold && rebindMissing(r, helper, ips) {
-											time.Sleep(400 * time.Millisecond)
-											if fresh, err := tcpOwners(); err == nil {
-												owners = fresh
-												s = classify(r, owners, helper, ips)
-											}
-										}
-									}
+									s, owners = recheckRule(desired, helper, ips, owners, force && !auto && !move)
 									s.WSL = link.Name
-									if rebind {
-										if s.Listening {
-											record("端口转发", addr(r.Bind, r.Port)+" 已恢复监听", false)
-										} else {
-											record("端口转发", addr(r.Bind, r.Port)+" 已重新应用，等待监听", true)
-										}
+									if s.Status != "未监听" {
+										delete(plan, id)
+									}
+									if s.Recovery == "" && !move && !s.Listening {
+										s.Recovery = "已" + action + "，等待复检"
 									}
 								} else {
-									record("端口转发", addr(r.Bind, r.Port)+" 规则已变化或重新应用失败", true)
+									s.Recovery = action + "失败或规则已变化"
+									record("端口转发", addr(r.Bind, r.Port)+" "+s.Recovery, true)
 								}
 							}
 						}
@@ -406,17 +477,19 @@ func watchPorts() {
 					mu.Lock()
 					s := next[id]
 					mu.Unlock()
-					if !s.Listening {
+					if _, candidate := candidates[id]; !s.Listening && !candidate {
 						continue
 					}
 					slots <- struct{}{}
 					wg.Go(func() {
 						defer func() { <-slots }()
 						s.Reachable, _ = probe(s.Dest, s.To, false)
-						if s.Reachable {
-							s.Status = "正常"
-						} else {
+						// 未监听的入口只记录目标探测结果。
+						if s.Listening {
 							s.Status = "目标离线"
+							if s.Reachable {
+								s.Status = "正常"
+							}
 						}
 						mu.Lock()
 						next[id] = s
@@ -424,6 +497,33 @@ func watchPorts() {
 					})
 				}
 				wg.Wait()
+				if verify != nil {
+					verifyHelper(verify, next)
+					verify = nil
+				} else if len(attempted) == 0 && len(candidates) > 0 {
+					for id := range candidates {
+						if !next[id].Reachable {
+							delete(candidates, id)
+							s := next[id]
+							s.Recovery = "等待目标可达"
+							next[id] = s
+						}
+					}
+					restarted, reason := attemptHelper(rules, candidates, helper)
+					for id := range candidates {
+						s := next[id]
+						s.Recovery = reason
+						next[id] = s
+					}
+					if restarted {
+						// 同一次故障最多重启一次。观察到监听恢复、配置更换或手动重试后解除。
+						for id, r := range candidates {
+							held[id] = r
+						}
+						verify = next
+						clear(plan)
+					}
+				}
 				lock.Lock()
 				prev := reports
 				reports = next
@@ -437,13 +537,28 @@ func watchPorts() {
 				}
 			}
 		}
+		if !complete {
+			clear(plan)
+			if verify != nil {
+				helperFailure("无法读取规则或监听状态")
+				verify = nil
+			}
+		}
 		d := 30 * time.Second
+		if verify != nil {
+			time.Sleep(5 * time.Second)
+			force = false
+			continue
+		}
 		if firstScan {
 			d = 5 * time.Second
 			firstScan = false
 		}
 		select {
-		case force = <-wakePorts:
+		case <-fixPorts:
+			force = true
+		case <-wakePorts:
+			force = false
 		case <-time.After(d):
 			force = false
 		}
