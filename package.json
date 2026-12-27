@@ -1,0 +1,16 @@
+{
+  "name": "guardian-frp",
+  "version": "1.0.0",
+  "description": "",
+  "scripts": {
+    "build": "powershell -NoProfile -File build.ps1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "dependencies": {
+    "esbuild": "^0.28.2",
+    "lucide": "^1.96.0"
+  }
+}

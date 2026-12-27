@@ -1,0 +1,345 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"golang.org/x/sys/windows"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	atom "sync/atomic"
+	"time"
+	"unsafe"
+)
+
+var lock sync.Mutex
+var autoRestart atom.Bool
+var maintenanceUntil atom.Int64
+
+func policyFlags() { autoRestart.Store(cfg.Opts[7] == true); maintenanceUntil.Store(cfg.Until) }
+func pauseRecovery() bool {
+	u := maintenanceUntil.Load()
+	return !autoRestart.Load() || u < 0 || u > time.Now().Unix()
+}
+
+var binaryPath string
+var workers = map[string]*Worker{}
+
+type Worker struct {
+	cancel  context.CancelFunc
+	done    chan struct{}
+	key     string
+	mu      sync.Mutex
+	pid     int
+	logged  bool
+	reg     map[string]bool
+	problem string
+}
+type State struct {
+	PID        int
+	Connected  bool
+	Registered map[string]bool
+	Issue      string
+	RDP        bool
+	RDPChecks  map[string]bool
+	MS         int
+	Tested     bool
+	Local      map[string]bool
+	History    []int
+}
+
+func verify(n Node) error {
+	p := "data/check.json"
+	defer os.Remove(p)
+	if e := atomic(p, n.config()); e != nil {
+		return e
+	}
+	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stop()
+	if exec.CommandContext(ctx, binaryPath, "verify", "-c", p).Run() != nil {
+		return errors.New("frpc 配置校验失败")
+	}
+	return nil
+}
+func (w *Worker) state() State {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	s := State{PID: w.pid, Connected: w.logged, Registered: map[string]bool{}, Issue: w.problem}
+	for k, v := range w.reg {
+		s.Registered[k] = v
+	}
+	return s
+}
+func (w *Worker) line(n Node, v string) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	switch {
+	case strings.Contains(v, "login to server success"):
+		w.logged = true
+		time.AfterFunc(2*time.Second, signal)
+		w.reg = map[string]bool{}
+		w.problem = ""
+	case strings.Contains(v, "start proxy success"):
+		for _, r := range n.Rules {
+			if strings.Contains(v, "["+r.Name+"] start proxy success") {
+				if w.reg == nil {
+					w.reg = map[string]bool{}
+				}
+				w.reg[r.Name] = true
+			}
+		}
+	case strings.Contains(v, "start error") || strings.Contains(v, "start proxy error"):
+		w.problem = "隧道注册失败，请检查远端端口"
+	case strings.Contains(v, "login to server failed") || strings.Contains(v, "connect to server error") || strings.Contains(v, "try to reconnect") || strings.Contains(v, "login to the server failed"):
+		w.logged = false
+		w.reg = nil
+		w.problem = "控制连接中断"
+		if strings.Contains(v, "token") {
+			w.problem = "认证失败，请核对令牌"
+		}
+	}
+}
+func (w *Worker) run(ctx context.Context, n Node) {
+	defer close(w.done)
+	p := fmt.Sprintf("data/node-%s-%d.json", n.IP, n.Port)
+	defer os.Remove(p)
+	delay := 3 * time.Second
+	for ctx.Err() == nil {
+		start := time.Now()
+		e := atomic(p, n.config())
+		cmd := exec.CommandContext(ctx, binaryPath, "-c", p)
+		var reader io.ReadCloser
+		err := e
+		if err == nil {
+			reader, err = cmd.StdoutPipe()
+		}
+		if err == nil {
+			cmd.Stderr = cmd.Stdout
+			err = cmd.Start()
+			if err != nil {
+				reader.Close()
+			}
+		}
+		if err == nil {
+			w.mu.Lock()
+			w.pid = cmd.Process.Pid
+			w.mu.Unlock()
+			scan := bufio.NewScanner(reader)
+			for scan.Scan() {
+				w.line(n, scan.Text())
+			}
+			if scan.Err() != nil {
+				io.Copy(io.Discard, reader)
+			}
+			cmd.Wait()
+		}
+		w.mu.Lock()
+		w.pid = 0
+		w.logged = false
+		w.reg = nil
+		w.problem = "进程已退出"
+		w.mu.Unlock()
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(start) > time.Minute {
+			delay = 3 * time.Second
+		}
+		msg := "frpc 进程已退出"
+		if e != nil {
+			msg = "无法写入节点配置，请检查磁盘和数据目录权限"
+		} else if err != nil {
+			msg = "无法启动 frpc，请检查程序文件和执行权限"
+		}
+		record(n.Name, msg, true)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		for pauseRecovery() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(2 * time.Second):
+			}
+		}
+		record(n.Name, "正在重新启动 frpc", false)
+		delay = min(delay*2, time.Minute)
+	}
+}
+func stopWorker(k string) {
+	if w := workers[k]; w != nil {
+		w.cancel()
+		select {
+		case <-w.done:
+		case <-time.After(4 * time.Second):
+		}
+		delete(workers, k)
+		delete(failures, k)
+		delete(failureSample, k)
+		delete(stats, k)
+	}
+}
+func reconcile() {
+	policyFlags()
+	needed := map[string]Node{}
+	for _, n := range cfg.Nodes {
+		if !cfg.Stopped && !n.Paused {
+			needed[n.Name] = n
+		}
+	}
+	for k, w := range workers {
+		n, ok := needed[k]
+		if !ok || string(n.config()) != w.key {
+			stopWorker(k)
+			delete(stats, k)
+		}
+	}
+	for k, n := range needed {
+		if workers[k] == nil {
+			ctx, cancel := context.WithCancel(context.Background())
+			w := &Worker{cancel: cancel, done: make(chan struct{}), key: string(n.config())}
+			workers[k] = w
+			go w.run(ctx, n)
+		}
+	}
+	syncForwards()
+}
+func ownJob() (windows.Handle, error) {
+	j, e := windows.CreateJobObject(nil, nil)
+	if e != nil {
+		return 0, e
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	_, e = windows.SetInformationJobObject(j, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&info)), uint32(unsafe.Sizeof(info)))
+	if e != nil {
+		return 0, e
+	}
+	return j, windows.AssignProcessToJobObject(j, windows.CurrentProcess())
+}
+
+type listener struct {
+	f     Forward
+	l     net.Listener
+	ctx   context.Context
+	stop  context.CancelFunc
+	slots chan struct{}
+}
+
+var listeners = map[int]*listener{}
+var bindErrors = map[int]string{}
+
+func (l *listener) serve() {
+	for {
+		a, e := l.l.Accept()
+		if e != nil {
+			if l.ctx.Err() == nil {
+				lock.Lock()
+				if listeners[l.f.Port] == l {
+					delete(listeners, l.f.Port)
+					l.stop()
+				}
+				lock.Unlock()
+			}
+			return
+		}
+		select {
+		case l.slots <- struct{}{}:
+		default:
+			a.Close()
+			continue
+		}
+		go func() {
+			defer func() { a.Close(); <-l.slots }()
+			b, e := net.DialTimeout("tcp4", addr(l.f.Dest, l.f.To), 5*time.Second)
+			if e != nil {
+				return
+			}
+			defer b.Close()
+			stop := context.AfterFunc(l.ctx, func() { a.Close(); b.Close() })
+			defer stop()
+			done := make(chan struct{})
+			go func() { io.Copy(b, a); b.(*net.TCPConn).CloseWrite(); close(done) }()
+			io.Copy(a, b)
+			a.(*net.TCPConn).CloseWrite()
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+			}
+		}()
+	}
+}
+func syncForwards() {
+	wanted := map[int]Forward{}
+	for _, f := range cfg.Forwards {
+		if f.On {
+			wanted[f.Port] = f
+		}
+	}
+	for k, l := range listeners {
+		if wanted[k] != l.f {
+			l.stop()
+			l.l.Close()
+			delete(listeners, k)
+		}
+	}
+	for k := range bindErrors {
+		if _, ok := wanted[k]; !ok {
+			delete(bindErrors, k)
+		}
+	}
+	for k, f := range wanted {
+		if listeners[k] != nil {
+			continue
+		}
+		a, e := net.Listen("tcp4", addr(f.Bind, k))
+		if e != nil {
+			if bindErrors[k] == "" {
+				record("本机", "无法监听 "+fmt.Sprint(k)+"，请检查端口占用", true)
+			}
+			bindErrors[k] = "监听失败"
+			continue
+		}
+		delete(bindErrors, k)
+		ctx, cancel := context.WithCancel(context.Background())
+		l := &listener{f, a, ctx, cancel, make(chan struct{}, 128)}
+		listeners[k] = l
+		go l.serve()
+	}
+}
+func probe(host string, p int, rdp bool) (bool, int) {
+	start := time.Now()
+	c, e := net.DialTimeout("tcp", addr(host, p), 2500*time.Millisecond)
+	if e != nil {
+		return false, 0
+	}
+	defer c.Close()
+	if rdp {
+		c.SetDeadline(time.Now().Add(3500 * time.Millisecond))
+		if _, e = c.Write([]byte{3, 0, 0, 19, 14, 224, 0, 0, 0, 0, 0, 1, 0, 8, 0, 3, 0, 0, 0}); e != nil {
+			return false, 0
+		}
+		var buf [256]byte
+		if _, e = io.ReadFull(c, buf[:4]); e != nil || buf[0] != 3 || buf[1] != 0 {
+			return false, 0
+		}
+		size := int(binary.BigEndian.Uint16(buf[2:4]))
+		if size < 11 || size > 256 {
+			return false, 0
+		}
+		if _, e = io.ReadFull(c, buf[4:size]); e != nil || buf[5] != 0xd0 || (size >= 19 && buf[11] == 3) {
+			return false, 0
+		}
+	}
+	return true, max(1, int(time.Since(start).Milliseconds()))
+}
+func init() { p, _ := os.Executable(); binaryPath = filepath.Join(filepath.Dir(p), "frpc.exe") }

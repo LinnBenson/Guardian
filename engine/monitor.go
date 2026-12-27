@@ -1,0 +1,672 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+	"unsafe"
+)
+
+type Health struct {
+	Warming, Pending, Blocked                                   bool
+	Cooldown                                                    int64
+	Sleep                                                       string
+	Online, RDP, Session, Disk, Task, Admin, Wifi, Auto, Memory bool
+	Port                                                        int
+	Checked, Heartbeat, NetSince, RemoteSince                   int64
+	IP                                                          string
+	LastAction                                                  string
+}
+
+var health Health
+var stats = map[string]State{}
+
+type Timers struct {
+	Internet, Remote, LastBoot int64
+	Blocked                    bool
+	Good                       int
+	Attempts                   map[string]int64
+}
+
+func (t *Timers) onStart(boot int64) {
+	if t.Internet > 0 && t.Internet < boot {
+		t.Internet = 0
+	}
+	if t.Remote > 0 && t.Remote < boot {
+		t.Remote = 0
+	}
+	t.Good = 0
+}
+
+var timers Timers
+var failures = map[string]int{}
+var failureSample = map[string]int64{}
+
+func countFailure(key string, now, seconds int64, grace bool) bool {
+	if grace || (failureSample[key] > 0 && now >= failureSample[key] && now-failureSample[key] < seconds) {
+		return false
+	}
+	failureSample[key] = now
+	failures[key]++
+	return true
+}
+
+var first = time.Now()
+
+func bootID() int64 { return time.Now().Add(-windows.DurationSinceBoot()).Unix() }
+func remoteSession() bool {
+	var a *windows.WTS_SESSION_INFO
+	var n uint32
+	if windows.WTSEnumerateSessions(0, 0, 1, &a, &n) != nil {
+		return true
+	}
+	defer windows.WTSFreeMemory(uintptr(unsafe.Pointer(a)))
+	for _, s := range unsafe.Slice(a, n) {
+		if s.State == 0 && s.SessionID != 0 && !strings.EqualFold(windows.UTF16PtrToString(s.WindowStationName), "console") {
+			return true
+		}
+	}
+	return false
+}
+func rdpPort() int {
+	k, e := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp`, registry.QUERY_VALUE)
+	if e == nil {
+		defer k.Close()
+		p, _, e := k.GetIntegerValue("PortNumber")
+		if e == nil && port(int(p)) {
+			return int(p)
+		}
+	}
+	return 3389
+}
+func inspectLocal(h *Health) {
+	h.Sleep = sleepPolicy()
+	h.Port = rdpPort()
+	h.Session = remoteSession()
+	h.RDP, _ = probe("127.0.0.1", h.Port, true)
+	h.Admin = windows.GetCurrentProcessToken().IsElevated()
+	var free uint64
+	if windows.GetDiskFreeSpaceEx(nil, &free, nil, nil) == nil {
+		h.Disk = free > 1024*1024*1024
+	}
+	var mem [64]byte
+	mem[0] = 64
+	ok, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GlobalMemoryStatusEx").Call(uintptr(unsafe.Pointer(&mem[0])))
+	h.Memory = ok != 0 && mem[4] < 95
+	_, e := os.Stat(filepath.Join(os.Getenv("SystemRoot"), "System32", "Tasks", "GuardianFRP Recovery"))
+	h.Task = e == nil
+	m, e := mgr.Connect()
+	if e == nil {
+		defer m.Disconnect()
+		s, e := m.OpenService("GuardianFRP")
+		if e == nil {
+			c, e := s.Config()
+			h.Auto = e == nil && c.StartType == mgr.StartAutomatic
+			s.Close()
+		}
+	}
+	a, _ := net.Interfaces()
+	ips := []string{}
+	for _, d := range a {
+		if d.Flags&net.FlagUp == 0 || d.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		addrs, _ := d.Addrs()
+		for _, v := range addrs {
+			ip, _, _ := net.ParseCIDR(v.String())
+			if ip.To4() != nil && !ip.IsLinkLocalUnicast() {
+				ips = append(ips, ip.String())
+				if strings.Contains(strings.ToLower(d.Name), "wi-fi") || strings.Contains(strings.ToLower(d.Name), "wlan") {
+					h.Wifi = true
+				}
+			}
+		}
+	}
+	h.IP = strings.Join(ips, ", ")
+}
+
+var web = &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func telegram(c Config, msg string) {
+	if c.Bot == "" || c.Chat == "" {
+		return
+	}
+	name, _ := os.Hostname()
+	r, e := web.PostForm("https://api.telegram.org/bot"+c.Bot+"/sendMessage", url.Values{"chat_id": {c.Chat}, "text": {name + " · " + msg}})
+	if r != nil {
+		r.Body.Close()
+	}
+	if e != nil || r.StatusCode != 200 {
+		record("通知", "Telegram 发送失败，请检查网络和配置", true)
+	} else {
+		record("通知", "Telegram 通知已发送", false)
+	}
+}
+func notify(c Config, idx int, msg string) {
+	if c.Opts[12] == true && c.Opts[idx] == true {
+		go telegram(c, msg)
+	}
+}
+func pulse(u string) {
+	r, e := web.Get(u)
+	if r != nil {
+		r.Body.Close()
+	}
+	if e == nil && r.StatusCode/100 == 2 {
+		lock.Lock()
+		health.Heartbeat = time.Now().Unix()
+		lock.Unlock()
+	} else {
+		record("外部监测", "心跳发送失败", true)
+	}
+}
+func interval(v any) int64                 { var i int64; fmt.Sscanf(fmt.Sprint(v), "%d", &i); return i }
+func expired(since, now, hours int64) bool { return hours > 0 && since > 0 && now-since >= hours*3600 }
+func mark(since *int64, now int64, bad bool) {
+	if !bad {
+		*since = 0
+	} else if *since == 0 || *since > now {
+		*since = now
+	}
+}
+func (t *Timers) decide(c Config, now int64, online bool, targets, reachable int, session, maintenance bool) bool {
+	mark(&t.Internet, now, !online && !maintenance && !c.Stopped)
+	mark(&t.Remote, now, online && targets > 0 && reachable == 0 && !maintenance && !c.Stopped)
+	if online && (reachable > 0 || targets == 0) && !maintenance && !c.Stopped {
+		t.Good++
+		if t.Good >= 10 {
+			t.Blocked = false
+		}
+	} else {
+		t.Good = 0
+	}
+	return !session && !t.Blocked && now-t.LastBoot >= 86400 && (expired(t.Remote, now, interval(c.Opts[10])) || expired(t.Internet, now, interval(c.Opts[11])))
+}
+func allowed(key string, seconds int64) bool {
+	if timers.Attempts == nil {
+		timers.Attempts = map[string]int64{}
+	}
+	now := time.Now().Unix()
+	if prev := timers.Attempts[key]; prev > 0 && now >= prev && now-prev < seconds {
+		return false
+	}
+	timers.Attempts[key] = now
+	return true
+}
+func startRDP() {
+	m, e := mgr.Connect()
+	if e != nil {
+		return
+	}
+	defer m.Disconnect()
+	s, e := m.OpenService("TermService")
+	if e != nil {
+		return
+	}
+	defer s.Close()
+	q, e := s.Query()
+	if e == nil && q.State == svc.Stopped && !remoteSession() {
+		if s.Start() == nil {
+			record("远程桌面", "服务已停止，已请求启动", false)
+		} else {
+			record("远程桌面", "无法启动，请检查服务启动类型", true)
+		}
+	}
+}
+func system(exe string, args ...string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, filepath.Join(os.Getenv("SystemRoot"), "System32", exe), args...).Run()
+}
+func localRDP(r Rule, h Health) bool {
+	if r.Local != h.Port {
+		return false
+	}
+	host := r.target()
+	if strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback() {
+		return true
+	}
+	name, _ := os.Hostname()
+	if strings.EqualFold(host, name) {
+		return true
+	}
+	for _, a := range strings.Split(h.IP, ", ") {
+		if host == a {
+			return true
+		}
+	}
+	return false
+}
+func check(n Node, s State, h Health, deep bool) State {
+	s.Tested = true
+	s.Local = map[string]bool{}
+	s.RDPChecks = map[string]bool{}
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	slots := make(chan struct{}, 8)
+	for _, r := range n.Rules {
+		isRDP := localRDP(r, h)
+		if !deep && !isRDP {
+			continue
+		}
+		if isRDP {
+			s.RDPChecks[r.Name] = false
+		}
+	}
+	for _, r := range n.Rules {
+		isRDP := localRDP(r, h)
+		if !deep && !isRDP {
+			continue
+		}
+		slots <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-slots }()
+			local, _ := probe(r.target(), r.Local, false)
+			ok, ms := false, 0
+			if isRDP && s.Connected && s.Registered[r.Name] {
+				ok, ms = probe(n.IP, r.Remote, true)
+			}
+			mu.Lock()
+			defer mu.Unlock()
+			s.Local[r.Name] = local
+			if ok {
+				s.RDP = true
+				s.RDPChecks[r.Name] = true
+				if s.MS == 0 || ms < s.MS {
+					s.MS = ms
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if !s.RDP && s.Connected {
+		ok, ms := probe(n.IP, n.Port, false)
+		s.MS = ms
+		s.Connected = ok
+	}
+	return s
+}
+
+type restartCheck struct {
+	due time.Time
+	rev int64
+}
+
+var pending restartCheck
+
+// Only a probe started after the warning period can confirm a restart.
+func (p *restartCheck) step(start time.Time, rev int64, eligible bool) string {
+	if !p.due.IsZero() {
+		if !eligible || p.rev != rev {
+			*p = restartCheck{}
+			return "cancel"
+		}
+		if start.Before(p.due) {
+			return ""
+		}
+		*p = restartCheck{}
+		return "confirm"
+	}
+	if eligible {
+		p.rev = rev
+		p.due = start.Add(time.Minute)
+		return "warn"
+	}
+	return ""
+}
+
+func startupGrace(age time.Duration, online bool) bool {
+	return age < 45*time.Second || (!online && age < 2*time.Minute)
+}
+
+type review struct {
+	when  time.Time
+	label string
+}
+
+var reviews = map[string]review{}
+
+func reviewLater(key, label string, delay time.Duration) {
+	reviews[key] = review{time.Now().Add(delay), label}
+	time.AfterFunc(delay, signal)
+}
+func reviewResult(key string, started time.Time, ok bool) {
+	r, exists := reviews[key]
+	if !exists || started.Before(r.when) {
+		return
+	}
+	delete(reviews, key)
+	msg := "修复后复检通过"
+	if !ok {
+		msg = "修复后复检仍未通过，等待下一轮检查"
+	}
+	record(r.label, msg, !ok)
+}
+
+var startupLogged, startupWarning bool
+
+func reportStartup(age time.Duration, h Health, connected, total, up, targets int) {
+	if startupLogged {
+		return
+	}
+	ready := h.Online && connected == total && up == targets && (targets == 0 || h.RDP)
+	if !ready && (age < 3*time.Minute || startupWarning) {
+		return
+	}
+	startupLogged = ready
+	startupWarning = !ready
+	netState := "正常"
+	if !h.Online {
+		netState = "尚未确认"
+	}
+	title := "启动复检通过"
+	if !ready {
+		title = "启动后仍有异常，将继续恢复"
+	}
+	record("启动体检", fmt.Sprintf("%s · 耗时 %d 秒，网络%s，节点 %d/%d，RDP 入口通过的节点 %d/%d", title, int(age.Seconds()), netState, connected, total, up, targets), !ready)
+}
+func measure() {
+	started := time.Now()
+	lock.Lock()
+	c := cfg
+	sample := map[string]State{}
+	for k, w := range workers {
+		sample[k] = w.state()
+	}
+	generation := map[string]*Worker{}
+	for k, w := range workers {
+		generation[k] = w
+	}
+	last := health
+	lock.Unlock()
+	h := Health{Heartbeat: last.Heartbeat, LastAction: last.LastAction}
+	inspectLocal(&h)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for _, n := range c.Nodes {
+		mu.Lock()
+		v, ok := sample[n.Name]
+		mu.Unlock()
+		if !ok {
+			continue
+		}
+		wg.Go(func() { s := check(n, v, h, c.Opts[8] == true); mu.Lock(); sample[n.Name] = s; mu.Unlock() })
+	}
+	internet := internetOK()
+	wg.Wait()
+	h.Online = internet
+	lock.Lock()
+	defer lock.Unlock()
+	if c.Rev != cfg.Rev {
+		return
+	}
+	incomplete := false
+	for k, w := range generation {
+		if w != workers[k] || w.state().PID != sample[k].PID {
+			delete(sample, k)
+			incomplete = true
+		}
+	}
+	if incomplete {
+		time.AfterFunc(5*time.Second, signal)
+	}
+	now := time.Now().Unix()
+	h.Checked = now
+	maint := c.Until < 0 || c.Until > now
+	if c.Until > 0 && !maint {
+		cfg.Until = 0
+		cfg.Rev++
+		cfg.save()
+		record("维护", "维护已结束，恢复守护", false)
+	}
+	for _, s := range sample {
+		if s.RDP {
+			h.Online = true
+		}
+	}
+	if networkChanged(last, h) {
+		requestDiagnosis()
+	}
+	if last.Checked != 0 && last.Online != h.Online {
+		if h.Online {
+			record("网络", "联网复检通过，继续检查远程入口", false)
+		} else {
+			record("网络", "互联网和远程入口暂未通过检测，15 秒后复检", true)
+			time.AfterFunc(15*time.Second, signal)
+		}
+	}
+	h.Warming = startupGrace(time.Since(first), h.Online)
+	if maint || c.Stopped {
+		clear(reviews)
+		clear(failures)
+		clear(failureSample)
+	}
+	reviewResult("/wifi", started, h.Online)
+	reviewResult("/rdp", started, h.RDP)
+	var targets, reachable int
+	var threshold int
+	fmt.Sscanf(c.Heal.Threshold, "连续 %d", &threshold)
+	for _, n := range c.Nodes {
+		k := n.Name
+		s, ok := sample[k]
+		if !ok {
+			continue
+		}
+		if s.RDP {
+			h.Online = true
+		}
+		hasRDP := false
+		for _, r := range n.Rules {
+			if localRDP(r, h) {
+				hasRDP = true
+				break
+			}
+		}
+		if hasRDP {
+			targets++
+			if s.RDP {
+				reachable++
+			}
+		}
+		old := stats[k]
+		if old.Tested {
+			for name, up := range s.Local {
+				if prev, ok := old.Local[name]; ok && prev != up {
+					msg := " 已恢复本机监听"
+					if !up {
+						msg = " 本地目标无法连接"
+					}
+					record(k, name+msg, !up)
+				}
+			}
+		}
+		s.History = append(old.History, s.MS)
+		if len(s.History) > 76 {
+			s.History = s.History[len(s.History)-76:]
+		}
+		stats[k] = s
+		broken := !s.Connected || hasRDP && !s.RDP || len(s.Registered) < len(n.Rules)
+		reviewResult("node/"+k, started, !broken)
+		if broken {
+			if !countFailure(k, now, interval(c.Opts[9]), maint || h.Warming) {
+				continue
+			}
+			if failures[k] == threshold {
+				msg := "远程入口未通过检查"
+				if s.Issue != "" {
+					msg = s.Issue
+				}
+				record(k, msg, true)
+				notify(c, 13, k+" · "+msg)
+				b, _ := json.Marshal(map[string]any{"at": now, "node": k, "probe": s, "host": h})
+				atomic("data/incident-"+n.IP+".json", b)
+			}
+		} else {
+			if failures[k] >= threshold {
+				record(k, "远程入口已恢复", false)
+				notify(c, 14, k+" 已恢复")
+			}
+			failures[k] = 0
+		}
+	}
+	if !incomplete && !c.Stopped && !maint {
+		connected := 0
+		for _, v := range sample {
+			if v.Connected {
+				connected++
+			}
+		}
+		reportStartup(time.Since(first), h, connected, len(sample), reachable, targets)
+	}
+	if !maint && c.Heal.Forward {
+		syncForwards()
+	}
+	if !maint && !h.Warming && h.Online && !h.Session && c.Opts[6] == true {
+		for _, n := range c.Nodes {
+			k := n.Name
+			v, ok := sample[k]
+			if !ok || failures[k] < threshold || v.RDP || strings.Contains(v.Issue, "认证") || v.PID == 0 && c.Opts[7] != true {
+				continue
+			}
+			if !h.RDP && v.Connected && len(v.RDPChecks) > 0 {
+				continue
+			}
+			if allowed("node/"+k, 300) {
+				reviewLater("node/"+k, k, 25*time.Second)
+				record(k, "连续检测失败，单独重连此节点", true)
+				stopWorker(k)
+				reconcile()
+				break
+			}
+		}
+	}
+	if h.RDP {
+		failures["/rdp"] = 0
+	} else {
+		countFailure("/rdp", now, interval(c.Opts[9]), maint || h.Warming)
+	}
+	if !h.RDP && !maint && !c.Stopped && c.Heal.Rdp && !h.Session && failures["/rdp"] >= threshold && allowed("rdp", interval(c.Heal.Cool)*60) {
+		reviewLater("/rdp", "远程桌面", 12*time.Second)
+		go startRDP()
+	}
+	if last.Checked != 0 && last.IP != h.IP {
+		record("网络", "本机网络地址发生变化，已复检入口", false)
+	}
+	if (!h.Disk || !h.Memory) && allowed("resources", 3600) {
+		record("资源", "可用磁盘或内存不足", true)
+		notify(c, 13, "可用磁盘或内存不足")
+	}
+	if !h.Warming && !maint && !c.Stopped && c.Heal.Wifi && !h.Session && !h.Online && reachable == 0 && timers.Internet > 0 && now-timers.Internet >= 15 && !wlanActive.Load() && allowed("wifi", 120) && wlanActive.CompareAndSwap(false, true) {
+		if len(c.WiFi) > 0 {
+			go trySaved(c)
+		} else {
+			reviewLater("/wifi", "网络", 65*time.Second)
+			go networkHeal(now-timers.Internet, timers.Internet > 0)
+		}
+	}
+
+	reboot := false
+	if !h.Warming || maint || c.Stopped {
+		if incomplete && !maint && !c.Stopped {
+			mark(&timers.Internet, now, !h.Online)
+			if !h.Online || reachable > 0 {
+				timers.Remote = 0
+			}
+		} else {
+			reboot = timers.decide(c, now, h.Online, targets, reachable, h.Session, maint)
+		}
+	}
+	h.RemoteSince = timers.Remote
+	h.NetSince = timers.Internet
+	if prev := timers.Attempts["restart-request"]; prev > 0 && now >= prev && now-prev < 900 {
+		reboot = false
+	}
+	switch pending.step(started, cfg.Rev, reboot && time.Since(first) > 3*time.Minute && time.Since(started) < 30*time.Second) {
+	case "warn":
+		pending.due = time.Now().Add(time.Minute)
+		time.AfterFunc(time.Minute, signal)
+		record("守护", "持续失联达到阈值，将在一分钟后复检", true)
+		notify(c, 15, "持续失联，将在一分钟后复检并尝试重启")
+	case "cancel":
+		record("守护", "状态已变化，取消自动重启", false)
+	case "confirm":
+		if !remoteSession() && allowed("restart-request", 900) {
+			confirmRestart(now)
+		}
+	}
+	h.Pending = !pending.due.IsZero()
+	h.Blocked = timers.Blocked
+	h.Cooldown = max(int64(0), timers.LastBoot+86400-now, timers.Attempts["restart-request"]+900-now)
+	if health.Heartbeat > h.Heartbeat {
+		h.Heartbeat = health.Heartbeat
+	}
+	health = h
+	b, _ := json.Marshal(timers)
+	atomic("data/timers.json", b)
+	if allowed("clean", 3600) {
+		files, _ := filepath.Glob("data/????-??-??.log")
+		for _, p := range files {
+			if info, e := os.Stat(p); e == nil && time.Since(info.ModTime()) > time.Duration(interval(c.Opts[5]))*24*time.Hour {
+				os.Remove(p)
+			}
+		}
+	}
+}
+func confirmRestart(now int64) {
+	previous := timers.LastBoot
+	timers.LastBoot = now
+	timers.Blocked = true
+	b, _ := json.Marshal(timers)
+	if atomic("data/timers.json", b) != nil {
+		record("守护", "无法保存重启保护记录，本次取消重启", true)
+	} else if system("shutdown.exe", "/r", "/t", "0", "/c", "Guardian 持续失联恢复") == nil {
+		return
+	} else {
+		record("守护", "系统未接受重启请求，至少 15 分钟后再复检", true)
+	}
+	timers.Blocked = false
+	timers.LastBoot = previous
+}
+func monitor() {
+	go func() {
+		for {
+			lock.Lock()
+			u := cfg.Pulse
+			pause := cfg.Until != 0
+			lock.Unlock()
+			if u != "" && !pause {
+				go pulse(u)
+			}
+			time.Sleep(time.Minute)
+		}
+	}()
+	for {
+		measure()
+		lock.Lock()
+		d := interval(cfg.Opts[9])
+		watch := cfg.Heal.Watch
+		lock.Unlock()
+		if watch {
+			atomic("data/beat", []byte(time.Now().Format(time.RFC3339)))
+		} else {
+			os.Remove("data/beat")
+		}
+		select {
+		case <-trigger:
+		case <-time.After(time.Duration(d) * time.Second):
+		}
+	}
+}
