@@ -40,12 +40,12 @@ func protected(now int64) bool {
 }
 
 // 仅检测已配置且启用的控制端口。登录成功、端口可达、协议回测通过是三种不同证据。
-func controlReachable(c Config) bool {
+func controlReachable(c Config, links []physicalLink) bool {
 	var wg sync.WaitGroup
 	results := make(chan bool, len(c.Nodes))
 	for _, n := range c.Nodes {
 		if !n.Paused {
-			wg.Go(func() { ok, _ := probe(n.IP, n.Port, false); results <- ok })
+			wg.Go(func() { ok, _ := remoteProbe(links, n.IP, n.Port, false); results <- ok })
 		}
 	}
 	wg.Wait()

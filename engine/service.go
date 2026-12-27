@@ -465,7 +465,8 @@ func main() {
 				os.Exit(1)
 			}
 			p, _ := strconv.Atoi(os.Args[3])
-			ok, _ := probe(os.Args[2], p, true)
+			links, _ := physicalLinks()
+			ok, _ := remoteProbe(links, os.Args[2], p, true)
 			if !ok {
 				os.Exit(1)
 			}

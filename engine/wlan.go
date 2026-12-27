@@ -1,16 +1,13 @@
 package main
 
 import (
-	"context"
-	"crypto/tls"
 	"errors"
 	"fmt"
 	"golang.org/x/sys/windows"
-	"math/bits"
-	"net"
+
 	"strings"
 	atom "sync/atomic"
-	"syscall"
+
 	"time"
 	"unsafe"
 )
@@ -205,61 +202,6 @@ func wifiPermitted(rev int64, path bool) bool {
 	ok := canContinueWiFi(cfg, rev, health, path, protected(policyNow()))
 	lock.Unlock()
 	return ok && !remoteSession()
-}
-func tlsReachable(ctx context.Context, address string) bool {
-	return tlsOn(ctx, address, 0)
-}
-func tlsOn(ctx context.Context, address string, index int) bool {
-	dial := &net.Dialer{}
-	if index > 0 {
-		dial.Control = func(_, _ string, c syscall.RawConn) error {
-			var sockErr error
-			err := c.Control(func(h uintptr) {
-				sockErr = windows.SetsockoptInt(windows.Handle(h), windows.IPPROTO_IP, 31, int(bits.ReverseBytes32(uint32(index))))
-			})
-			if err != nil {
-				return err
-			}
-			return sockErr
-		}
-	}
-	d := tls.Dialer{NetDialer: dial, Config: &tls.Config{MinVersion: tls.VersionTLS12}}
-	c, err := d.DialContext(ctx, "tcp", address)
-	if err != nil {
-		return false
-	}
-	c.Close()
-	return true
-}
-func internetOK() bool { return internetOn(0) }
-func internetOn(index int) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-	targets := []string{"223.5.5.5:443", "1.1.1.1:443", "8.8.8.8:443"}
-	results := make(chan bool, len(targets))
-	for i, address := range targets {
-		go func() {
-			if i > 0 {
-				select {
-				case <-ctx.Done():
-					return
-				case <-time.After(time.Duration(i) * 350 * time.Millisecond):
-				}
-			}
-			results <- tlsOn(ctx, address, index)
-		}()
-	}
-	for range targets {
-		select {
-		case ok := <-results:
-			if ok {
-				return true
-			}
-		case <-ctx.Done():
-			return false
-		}
-	}
-	return false
 }
 func trySaved(c Config, path bool, online func() bool, accepted func()) {
 

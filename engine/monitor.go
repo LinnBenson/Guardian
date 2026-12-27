@@ -21,6 +21,8 @@ import (
 )
 
 type Health struct {
+	DirectVia                                                   string
+	DirectUnknown                                               bool
 	sampled                                                     time.Time
 	rdpVerified                                                 bool
 	Public, Control, FRP, PathFailure, Guarded                  bool
@@ -324,7 +326,7 @@ func localRDP(r Rule, h Health) bool {
 	}
 	return false
 }
-func check(n Node, s State, h Health, deep bool) State {
+func check(n Node, s State, h Health, deep bool, links []physicalLink) State {
 	s.Tested = true
 	s.Local = map[string]bool{}
 	s.RDPChecks = map[string]bool{}
@@ -351,7 +353,7 @@ func check(n Node, s State, h Health, deep bool) State {
 			local, _ := probe(r.target(), r.Local, false)
 			ok, ms := false, 0
 			if isRDP && s.Connected && s.Registered[r.Name] {
-				ok, ms = probe(n.IP, r.Remote, true)
+				ok, ms = remoteProbe(links, n.IP, r.Remote, true)
 			}
 			mu.Lock()
 			defer mu.Unlock()
@@ -367,7 +369,7 @@ func check(n Node, s State, h Health, deep bool) State {
 	}
 	wg.Wait()
 	if !s.RDP && s.Connected {
-		ok, ms := probe(n.IP, n.Port, false)
+		ok, ms := remoteProbe(links, n.IP, n.Port, false)
 		s.MS = ms
 		s.Connected = ok
 	}
@@ -474,6 +476,8 @@ func measure() {
 	lock.Unlock()
 	h := Health{Heartbeat: last.Heartbeat, LastAction: last.LastAction}
 	inspectLocal(&h)
+	links, known := physicalLinks()
+	h.DirectUnknown = !known
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	for _, n := range c.Nodes {
@@ -483,10 +487,12 @@ func measure() {
 		if !ok {
 			continue
 		}
-		wg.Go(func() { s := check(n, v, h, c.Opts[8] == true); mu.Lock(); sample[n.Name] = s; mu.Unlock() })
+		wg.Go(func() { s := check(n, v, h, c.Opts[8] == true, links); mu.Lock(); sample[n.Name] = s; mu.Unlock() })
 	}
-	internet := internetOK()
+	via := internetVia(links)
 	wg.Wait()
+	h.DirectVia = via
+	internet := via != ""
 
 	h.Public = internet
 	for _, v := range sample {
@@ -495,7 +501,7 @@ func measure() {
 		}
 	}
 	if !h.Control && !c.Stopped {
-		h.Control = controlReachable(c)
+		h.Control = controlReachable(c, links)
 	}
 
 	lock.Lock()
@@ -503,7 +509,7 @@ func measure() {
 	if c.Rev != cfg.Rev {
 		return
 	}
-	incomplete := false
+	incomplete := !known
 	for k, w := range generation {
 		if w != workers[k] || w.state().PID != sample[k].PID {
 			delete(sample, k)
@@ -513,7 +519,7 @@ func measure() {
 	hosts := controlCandidates(c, sample)
 	h.FRP = verifiedFRP(sample)
 	h.Online = internet || h.FRP
-	if incomplete {
+	if incomplete && known {
 		time.AfterFunc(5*time.Second, signal)
 	}
 	now := policyNow()
@@ -589,7 +595,7 @@ func measure() {
 		broken := !s.Connected || hasRDP && !s.RDP || len(s.Registered) < len(n.Rules)
 		reviewResult("node/"+k, started, !broken && s.PID > 0)
 		if broken {
-			if !countFailure(k, now, interval(c.Opts[9]), maint || h.Warming) {
+			if !countFailure(k, now, interval(c.Opts[9]), maint || h.Warming || !known) {
 				continue
 			}
 			if failures[k] == threshold {
@@ -627,11 +633,11 @@ func measure() {
 	if !maint && c.Heal.Forward {
 		syncForwards()
 	}
-	if reviewChanges(sample, h, maint, started) {
+	if known && reviewChanges(sample, h, maint, started) {
 		signal()
 		return
 	}
-	if !maint && !h.Warming && !wlanActive.Load() && now >= resumeUntil && h.Online && (timers.DownSince == 0 && (timers.LinkSince == 0 || now-timers.LinkSince >= 30)) && !h.Session && c.Opts[6] == true {
+	if known && !maint && !h.Warming && !wlanActive.Load() && now >= resumeUntil && h.Online && (timers.DownSince == 0 && (timers.LinkSince == 0 || now-timers.LinkSince >= 30)) && !h.Session && c.Opts[6] == true {
 		for _, n := range c.Nodes {
 			k := n.Name
 			v, ok := sample[k]
@@ -676,7 +682,7 @@ func measure() {
 	h.assess(c, now, threshold, kind, h.Warming || maint || c.Stopped || h.Session || incomplete || time.Since(started) > 30*time.Second)
 
 	reboot := false
-	if !h.Warming || maint || c.Stopped {
+	if known && !h.Warming || maint || c.Stopped {
 		if incomplete && !maint && !c.Stopped {
 			outage(&timers.Internet, &timers.NetPause, now, !h.Online)
 			mark(&timers.DownSince, now, !h.Online)

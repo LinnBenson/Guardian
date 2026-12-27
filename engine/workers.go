@@ -187,7 +187,7 @@ func (w *Worker) run(ctx context.Context, n Node) {
 	}
 }
 func stopWorker(k string) {
-	delete(changes,k)
+	delete(changes, k)
 	if w := workers[k]; w != nil {
 		w.cancel()
 		select {
@@ -350,8 +350,17 @@ func syncForwards() {
 	}
 }
 func probe(host string, p int, rdp bool) (bool, int) {
+	return probeOn(host, p, rdp, 0)
+}
+func probeOn(host string, p int, rdp bool, index int) (bool, int) {
 	start := time.Now()
-	c, e := net.DialTimeout("tcp", addr(host, p), 2500*time.Millisecond)
+	dial := linkDialer(index)
+	dial.Timeout = 2500 * time.Millisecond
+	network := "tcp"
+	if index > 0 {
+		network = "tcp4"
+	}
+	c, e := dial.Dial(network, addr(host, p))
 	if e != nil {
 		return false, 0
 	}

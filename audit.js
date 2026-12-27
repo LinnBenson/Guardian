@@ -35,7 +35,7 @@ export function auditRows(data,live,esc,btn,Copy){
  ['物理网卡',state(d.Card)],['默认网关',state(d.Gateway)],['DNS 解析',state(d.DNS),d.DNS==='failed'],['互联网',h.Online],['Wi-Fi',h.Wifi?'已连接':'未使用或未连接'],['当前 IP 冲突',state(d.Conflict),conflict],
  ['本机地址',h.IP||'无'],...(d.Event?[['历史冲突 · '+d.EventTime,d.Peer||'未记录对端']]:[])
  ])+group('无人值守保障',[
- ['公网 TLS 检测',h.Public?'已通过':'未通过',!h.Public],['FRP 控制端口',h.Control?'可达':data.stopped?'已停用':'未确认'],['FRP 业务验证',data.stopped?'已停用':h.FRP?'至少一个节点通过':'未通过'],
+ ['国内公网直连',h.DirectUnknown?'未识别物理网卡':h.Public?'已通过 · '+h.DirectVia:'未通过',!h.Public],['FRP 控制端口直连',h.Control?'可达':data.stopped?'已停用':'未确认'],['FRP 业务验证',data.stopped?'已停用':h.FRP?'至少一个节点通过':'未通过'],
  ['独立 RDP 地址',healthy+' 个可用',healthy<2],['服务可用 Wi-Fi',usable+' / '+configured.length,usable<configured.length||usable<2],
  ['网络恢复',h.Recovery||'检查中'],['网卡节能',d.Power==='enabled'?'允许系统关闭':d.Power==='disabled'?'未启用':d.Power==='error'?'设备查询失败':d.Power==='unsupported'?'驱动不支持':'未确认',d.Power==='enabled'],
  ['外部心跳',live.heartbeat?'已配置':'未配置'],['程序副本',state(d.Standby),d.Standby!=='ok']

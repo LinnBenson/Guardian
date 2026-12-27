@@ -103,7 +103,7 @@ func TestConnectionEvidence(t *testing.T) {
 		}
 	}()
 	c := Config{Nodes: []Node{{IP: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port}}}
-	if !controlReachable(c) {
+	if !controlReachable(c, nil) {
 		t.Fatal("回环端口未响应")
 	}
 	state := State{Tested: true}

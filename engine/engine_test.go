@@ -382,7 +382,7 @@ func TestTCPAcceptanceIsNotInternet(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
-	if tlsReachable(ctx, l.Addr().String()) {
+	if tlsProbe(ctx, tlsTarget{address: l.Addr().String()}, 0) {
 		t.Fatal("portal classified as usable internet")
 	}
 }

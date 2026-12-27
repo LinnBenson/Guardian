@@ -86,7 +86,7 @@ try{
  }
 }catch{}
 try{
- if(Resolve-DnsName www.microsoft.com -Type A -DnsOnly -QuickTimeout -ErrorAction Stop){$r.DNS='ok'}
+ if(Resolve-DnsName www.qq.com -Type A -DnsOnly -QuickTimeout -ErrorAction Stop){$r.DNS='ok'}
  }catch{
  try{if(Resolve-DnsName www.baidu.com -Type A -DnsOnly -QuickTimeout -ErrorAction Stop){$r.DNS='ok'}}catch{$r.DNS='failed'}
  }

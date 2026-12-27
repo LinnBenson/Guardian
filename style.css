@@ -117,13 +117,13 @@ header .modeTag:empty{display:none}
 .aboutName span{border-radius:7px;color:#3658e9;background:#fff;padding:4px 9px;font-size:13px;font-weight:600}
 .aboutHero p{margin:7px 0 0;color:#566b91;font-size:13px}
 .aboutRow svg,.aboutRow span{color:#526b96}
-.signalMap{position:relative;isolation:isolate;background:radial-gradient(ellipse at 50% 35%,#dbe4ff,transparent 55%),linear-gradient(115deg,#eff9ff,#edf3ff 53%,#f2f0ff);border:1px solid #dfe8ff;padding:0 9%;--ink:#4164ef;--pulse:#405bff;--return:#059fd9}
+.signalMap{--phase:0s;position:relative;isolation:isolate;background:radial-gradient(ellipse at 50% 35%,#dbe4ff,transparent 55%),linear-gradient(115deg,#eff9ff,#edf3ff 53%,#f2f0ff);border:1px solid #dfe8ff;padding:0 9%;--ink:#4164ef;--pulse:#405bff;--return:#059fd9}
 .signalMap:before{content:'';position:absolute;inset:0;z-index:-1;background:radial-gradient(#8099d64d .8px,transparent 1px) 50% 50%/14px 14px;mask-image:linear-gradient(transparent,#000 36%,#0009 72%,transparent)}
 .signalMap .station{gap:12px;font-weight:500;line-height:18px;color:#24416c}
 .signalMap .station b{border:1px solid #fff;color:var(--ink);box-shadow:0 0 0 5px #ffffff73,0 6px 14px #3158ae22,inset 0 -3px 8px #e7efff85}
 .signalMap .station:nth-child(3) b{background:linear-gradient(145deg,#638dff,#3a50ed 85%);color:white;border-color:#ffffff99;box-shadow:0 0 0 5px #ffffff9e,0 5px 16px #305bea52,inset 0 1px 3px #ffffff55}
 .signalMap.live .station:nth-child(3) b:before{content:'';position:absolute;inset:-6px;border:1px solid #7894fc;border-radius:20px;animation:beacon 2.4s ease-out var(--phase) infinite}
-.signalMap .station:last-child b:after{content:'';position:absolute;width:9px;height:9px;border-radius:50%;border:2px solid white;background:#0dc295;bottom:-2px;right:-2px}
+.signalMap .station:last-of-type b:after{content:'';position:absolute;width:9px;height:9px;border-radius:50%;border:2px solid white;background:#0dc295;bottom:-2px;right:-2px}
 .signalRail{flex:1;min-width:0;height:60px;margin-top:-30px;fill:none;stroke:#a6bcfb;stroke-width:1.15;stroke-linecap:round}
 .signalRail path{vector-effect:non-scaling-stroke}
 .signalRail path:nth-child(5){stroke:#839efa}
@@ -133,11 +133,14 @@ header .modeTag:empty{display:none}
 .signalMap.idle,.signalMap.lost{filter:saturate(.4)}
 .signalMap:not(.live) .packet{display:none}
 .signalMap:not(.live) .signalRail{stroke-dasharray:4 5}
-.signalMap.lost .station:last-child b:after{background:#f29d28}
-.signalMap.idle .station:last-child b:after{background:#8293a9}
+.signalMap.lost .station:last-of-type b:after{background:#f29d28}
+.signalMap.idle .station:last-of-type b:after{background:#8293a9}
 @keyframes transit{to{stroke-dashoffset:-100}}
 @keyframes beacon{from{transform:scale(.96);opacity:.8}to{transform:scale(1.47);opacity:0}}
-@media(prefers-reduced-motion:reduce){.signalMap .signalRail .packet,.signalMap.live .station:nth-child(3) b:before{animation:none;display:none}}
+.signalMap.still .packet,.signalMap.still.live .station:nth-child(3) b:before{animation:none;display:none}
+.signalMap .flowToggle{position:absolute;right:5px;top:5px;width:26px;height:26px;color:#5771aa;background:transparent}
+.signalMap .flowToggle:hover,.signalMap .flowToggle:focus-visible{background:#dde7ff;color:#264ac2}
+.signalMap .flowToggle svg{width:14px;height:14px}
 .node{display:grid;grid-template-columns:35px minmax(0,1fr) auto;grid-template-rows:auto auto;column-gap:8px;row-gap:4px;align-content:center;padding:8px}
 .node .badge{grid-row:1/3}
 .node div:not(.push),.node .latency{display:contents}

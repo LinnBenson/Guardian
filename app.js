@@ -9,6 +9,8 @@ const icon=(i,z=18)=>createElement(i,{width:z,height:z,'stroke-width':1.75}).out
 const btn=(a,i,label,t='',cls='')=>'<button type="button" data-a="'+a+'" class="'+cls+'" title="'+label+'" aria-label="'+label+'">'+icon(i)+(t?'<span>'+t+'</span>':'')+'</button>'
 const clock=()=>new Date().toLocaleTimeString('zh-CN',{hour12:false})
 let pane=0,checkTime=clock()
+let flowPaused=false
+try{flowPaused=localStorage.getItem('guardian.flowPaused')==='1'}catch{}
 const healTabs=['守护状态','恢复策略','远程桌面','体检']
 function option(i,label,key,values){
  const native=typeof key==='number',v=native?data.opts[key]:data.heal[key]
@@ -404,6 +406,12 @@ if(host){
 }
 
 function act(a){
+ if(a==='toggleFlow'){
+  flowPaused=!flowPaused
+  try{localStorage.setItem('guardian.flowPaused',flowPaused?'1':'0')}catch{}
+  render(true)
+  return
+ }
  if(['min','max','close'].includes(a)){host?.postMessage(a);return}
  if(dlg.open)dlg.close()
  let n=cur(),p=parseInt(a.match(/\d+/)?.[0]),j=+a.split('-')[1]
@@ -490,13 +498,13 @@ function connectionMap(n){
  const paused=n.paused||data.stopped, online=active(n)
  const mode=paused?'idle':online?'live':'lost'
  const labels=['本机','frpc',paused?'已停止':online?'frps'+(+n.ms?' · '+n.ms+' ms':''):'未连接']
- // Use the document clock so polling never resets the moving pulses.
- const phase=-((document.timeline.currentTime||0)%4800)
+ // 保持动画延迟固定，轮询更新延迟文字时不重设动画时间轴。
+ const toggle=mode==='live'?btn('toggleFlow',flowPaused?Play:Pause,flowPaused?'播放连接动画':'暂停连接动画','','flowToggle'):''
  const rail='<svg class="signalRail" aria-hidden="true" viewBox="0 0 200 60" preserveAspectRatio="none">'+
  [17,43].map((y,i)=>{
   const d='M0 30 H14 C40 30 36 '+y+' 60 '+y+' H140 C164 '+y+' 160 30 186 30 H200'
   return '<path d="'+d+'"/><path class="packet p'+i+'" pathLength="100" d="'+d+'"/>'
  }).join('')+'<path d="M0 30H200"/><path class="packet core" pathLength="100" d="M0 30H200"/></svg>'
- return '<div class="path signalMap '+mode+'" style="--phase:'+phase+'ms">'+
- [Monitor,Server,Globe].map((i,k)=>'<div class="station"><b>'+icon(i,24)+'</b><span>'+labels[k]+'</span></div>').join(rail)+'</div>'
+ return '<div class="path signalMap '+mode+(flowPaused?' still':'')+'">'+
+ [Monitor,Server,Globe].map((i,k)=>'<div class="station"><b>'+icon(i,24)+'</b><span>'+labels[k]+'</span></div>').join(rail)+toggle+'</div>'
 }
