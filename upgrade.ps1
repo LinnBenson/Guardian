@@ -94,6 +94,7 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
  $next=if($previous -eq 'A'){'B'}else{'A'}
  $apps=@(Get-Process -Name Guardian -ErrorAction SilentlyContinue|Where-Object {$_.Path -eq $ui})
  $saved=@()
+ $outcome='ok'
  $safe=$true
  $stopped=$false
  $changed=$false
@@ -129,9 +130,11 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
   Start-Service -Name GuardianFRP
   Wait-GuardianReady $bin $before
   # 健康检查通过才切换恢复副本，中断时保留原有已验证版本。
+  Native sc.exe @('failureflag','GuardianFRP','1')
   Set-GuardianSlot $dir $next
  } catch {
   $failure=$_
+  $outcome='failed'
   if($stopped){
    $safe=$false
    if($changed){
@@ -149,10 +152,12 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
    Start-Service -Name GuardianFRP
    Wait-GuardianReady $bin $before
    $safe=$true
+   $outcome="rollback"
   }
   throw $failure
  } finally {
   $markerHandle.Dispose()
+  try{[IO.File]::WriteAllText((Join-Path $dataDir 'upgrade.result'),$outcome)}catch{}
   if($safe){Remove-Item -LiteralPath $marker -ErrorAction SilentlyContinue}
 
   if($safe -and $stopped){Refresh-GuardianDiagnosis}

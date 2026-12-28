@@ -287,10 +287,7 @@ func cycleHelper(s helperService, pid int, wait func()) error {
 func helperFailure(reason string) {
 	msg := "IP Helper 恢复未完成：" + reason
 	record("端口转发", msg, true)
-	lock.Lock()
-	c := cfg
-	lock.Unlock()
-	notify(c, 13, msg)
+	emit("helper", msg)
 }
 
 func attemptHelper(rules, candidates map[string]proxyRule, pid int, held helperRetries) (bool, string) {
@@ -352,6 +349,7 @@ func attemptHelper(rules, candidates map[string]proxyRule, pid int, held helperR
 		return false, "无法保存规则备份，已取消重启"
 	}
 	maps.Copy(held, pending)
+	emit("start", "正在重启 IP Helper")
 	record("端口转发", "规则重新应用、重建后仍未监听，已备份全部规则，尝试重启 IP Helper", true)
 	if e = cycleHelper(s, pid, func() { time.Sleep(250 * time.Millisecond) }); e != nil {
 		helperFailure(e.Error())
@@ -387,5 +385,6 @@ func verifyHelper(before, after map[string]proxyReport) {
 		helperFailure(problem)
 		return
 	}
+	emit("helper", "服务重启后已复核监听状态")
 	record("端口转发", fmt.Sprintf("IP Helper 重启后已复核 %d 条规则，未发现未监听项", len(after)), false)
 }

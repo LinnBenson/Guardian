@@ -51,17 +51,19 @@ type Healing struct {
 	Protect   bool   `json:"protect"`
 }
 type Config struct {
-	WiFi     []string  `json:"wifi"`
-	Nodes    []Node    `json:"nodes"`
-	Forwards []Forward `json:"forwards"`
-	Opts     []any     `json:"opts"`
-	Heal     Healing   `json:"heal"`
-	Bot      string    `json:"bot,omitempty"`
-	Chat     string    `json:"chat,omitempty"`
-	Pulse    string    `json:"pulse,omitempty"`
-	Stopped  bool      `json:"stopped"`
-	Until    int64     `json:"until"`
-	Rev      int64     `json:"rev"`
+	Notice   Notice           `json:"notice"`
+	WiFi     []string         `json:"wifi"`
+	Nodes    []Node           `json:"nodes"`
+	Forwards []Forward        `json:"forwards"`
+	Opts     []any            `json:"opts"`
+	Heal     Healing          `json:"heal"`
+	Bot      string           `json:"bot,omitempty"`
+	Chat     string           `json:"chat,omitempty"`
+	Pulse    string           `json:"pulse,omitempty"`
+	Stopped  bool             `json:"stopped"`
+	Lease    MaintenanceLease `json:"lease,omitempty"`
+	Until    int64            `json:"until"`
+	Rev      int64            `json:"rev"`
 }
 
 func defaults() Config {
@@ -146,8 +148,11 @@ func (c Config) validate() error {
 			return errors.New("心跳地址必须是 HTTPS")
 		}
 	}
-	if c.Opts[12] == true && (!regexp.MustCompile(`^\d+:[\w-]+$`).MatchString(c.Bot) || !regexp.MustCompile(`^-?\d+$`).MatchString(c.Chat)) {
+	if c.Opts[12] == true && (!regexp.MustCompile(`^\d+:[\w-]+$`).MatchString(c.Bot) || !validChats(c.Chat)) {
 		return errors.New("请设置有效的 Telegram 令牌和会话 ID")
+	}
+	if err := c.Notice.validate(); err != nil {
+		return err
 	}
 	seen := map[string]bool{}
 	for _, n := range c.Nodes {
@@ -239,8 +244,16 @@ func (c Config) save() error {
 	if _, e = decodeSettings(b); e != nil {
 		return e
 	}
-	if e = atomic(primarySettings, b); e != nil {
+	if e = atomic(savingFile, []byte("pending")); e != nil {
 		return e
+	}
+	if e = atomic(primarySettings, b); e != nil {
+		os.Remove(savingFile)
+		return e
+	}
+	if archive(c, b) != nil {
+		record("配置", "应急副本更新失败，请检查磁盘空间", true)
+		emit("config", "应急副本更新失败")
 	}
 	mirrorOK = atomic(goodSettings, b) == nil
 	if !mirrorOK {
@@ -283,9 +296,7 @@ func loadSettings(repair bool) error {
 	}
 	usedMirror = false
 	if e != nil {
-		if os.IsPermission(e) {
-			return e
-		}
+
 		backup, err := os.ReadFile(goodSettings)
 		if err != nil {
 			return e
@@ -296,7 +307,12 @@ func loadSettings(repair bool) error {
 		}
 		usedMirror = true
 		if repair {
-			mirrorOK = atomic(primarySettings, backup) == nil
+			mirrorOK = preserveBroken(primarySettings) == nil && atomic(primarySettings, backup) == nil
+			if mirrorOK {
+				if archive(c, backup) != nil {
+					record("配置", "应急副本更新失败", true)
+				}
+			}
 		}
 	} else if repair {
 		mirrorOK = atomic(goodSettings, b) == nil

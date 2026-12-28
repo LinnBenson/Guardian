@@ -89,8 +89,8 @@ function remoteWarning(v){
  warning.showModal()
 }
 function payload(){
- const {nodes,opts,heal,forwards,rev,bot,chat,pulse,stopped,wifi}=data
- return {nodes:nodes.map(({name,ip,port,token,paused,rules})=>({name,ip,port,token,paused:!!paused,rules})),opts,heal,forwards,rev,bot,chat,pulse,stopped,wifi}
+ const {nodes,opts,heal,forwards,rev,bot,chat,pulse,stopped,wifi,notice}=data
+ return {nodes:nodes.map(({name,ip,port,token,paused,rules})=>({name,ip,port,token,paused:!!paused,rules})),opts,heal,forwards,rev,bot,chat,pulse,stopped,wifi,notice}
 }
 function save(){
  if(!connected||waiting)return
@@ -163,6 +163,13 @@ function update(v){
  return
  }
  if(!v.config||order.busy())return
+ if(v.degraded){
+ connected=false;waiting=false;root.inert=false;if(dlg.open)dlg.close()
+ root.innerHTML='<header><b>Guardian</b><div class="push"></div>'+btn('min',Minus,'最小化')+btn('close',X,'关闭窗口')+'</header><div class="empty">'+icon(ShieldCheck,36)+'<h2>配置暂时不可用</h2><p>已暂停连接和自动修复，每 30 秒重新检查。</p><p>请检查数据目录权限或恢复有效的加密配置。</p></div>'
+ return
+ }
+ const lastNotice=v.notices?.[0]
+ if(connected&&lastNotice?.Title?.includes('通知测试')&&JSON.stringify(lastNotice)!==JSON.stringify(live.notices?.[0]))toast('Telegram 测试 · '+lastNotice.Result)
  if(connected&&!waiting&&(dlg.open||$('.menu')||document.activeElement?.matches('input,select')))return
  if(waiting&&pendingEdit&&v.replyTo!==pendingEdit.op)return
  const polling=connected&&!waiting&&v.replyTo==='get'&&data.rev===v.config.rev
@@ -199,7 +206,7 @@ function audit(){
  return '<div class="head"><h3>无人值守体检</h3><div class="push"></div>'+btn('inspect',RefreshCw,'刷新系统与连接状态','立即检查','outline')+btn('repair',RotateCcw,'修复已停止的进程和监听','安全修复','outline')+'</div>'+auditRows(data,live,esc,btn,Copy)
 }
 function credentials(){
- modal('通知与外部监测','<label>Bot Token<input type="password" autocomplete="off" name="bot" placeholder="留空保持原值"></label><label>Chat ID<input name="chat" placeholder="留空保持原值"></label><label>心跳 URL<input name="pulse" type="password" autocomplete="off" placeholder="HTTPS · 输入 - 清除"></label><small>每分钟请求一次心跳地址。离线告警需在外部服务配置。</small>',v=>{Object.assign(data,v);if(v.bot&&v.chat)data.opts[12]=true})
+ modal('连接 Telegram','<label>Bot Token<input type="password" autocomplete="off" name="bot" placeholder="'+(live.telegram?'留空保持原值':'填写机器人令牌')+'"></label><label>Chat ID<input name="chat" placeholder="'+(live.telegram?'留空保持原值':'填写接收方 ID')+'"></label><small>多个 ID 用英文逗号分隔。群组话题使用 ID:话题号。</small>',v=>{v.chat=v.chat.replaceAll('，',',').replace(/\s/g,'');v.bot=v.bot.trim();if(!live.telegram&&(!v.bot||!v.chat))return '请填写机器人令牌和接收方 ID';Object.assign(data,v);if(v.bot&&v.chat)data.opts[12]=true})
 }
 
 const search=()=>'<label class="search">'+icon(Search,16)+'<input id="search" type="search" aria-label="搜索" placeholder="搜索" value="'+esc(query)+'"></label>'
@@ -213,6 +220,7 @@ function patchStatus(parent,next){
   const a=old[i],b=fresh[i]
   if(!a){parent.append(b);continue}
   if(!b){a.remove();continue}
+  if(a.nodeName==="DETAILS"&&b.nodeName==="DETAILS")b.open=a.open
   if(a.isEqualNode(b))continue
   if(a.nodeName!==b.nodeName||a.nodeType!==1||a.dataset?.a!==b.dataset?.a||a.matches('svg,select,input')){
    a.replaceWith(b);continue
@@ -223,9 +231,11 @@ function patchStatus(parent,next){
  }
 }
 function render(polling=false){
+ const expanded=!!$(".tgGroups")?.open,noticeScroll=$(".tgPage")?.parentElement.scrollTop||0
  let online=nodes().filter(active),count=ns=>ns.reduce((s,n)=>s+n.rules.length,0)
- const markup='<header><img src="icon.png"><b>Guardian</b><small class="adminTag">管理员</small><small class="modeTag">'+(data.stopped?'FRP 已停用':data.until?'维护模式':'')+'</small><div class="push"></div>'+btn('min',Minus,'最小化')+btn('max',Square,'最大化或还原')+btn('close',X,'关闭窗口')+'</header><div class="workspace"><nav>'+[Server,ArrowRightLeft,Cable,ShieldCheck,ScrollText,Settings].map((i,k)=>btn('nav'+k,i,nav[k],'',k===tab?'chosen':'')).join('')+'</nav>'+[home,all,forwards,healing,logs,settings][tab]()+'</div><footer>'+icon(ShieldCheck,16)+(data.stopped?'已停止 ':data.until?'维护中 ':'服务运行中 ')+icon(Server,15)+online.length+' / '+nodes().length+icon(ArrowRightLeft,15)+online.reduce((total,n)=>total+n.rules.filter(r=>ruleUp(n,r)).length,0)+' / '+count(nodes())+'<div class="push"></div>'+btn('power',Power,data.stopped?'启动 FRP':'停止 FRP',data.stopped?'启动 FRP':'停止 FRP')+btn('maint',Clock,'维护模式',data.until?'恢复守护':'维护')+icon(Clock,14)+'<time>'+clock()+'</time>'+btn('notify',Bell,'通知设置')+'</footer>'
+ const markup='<header><img src="icon.png"><b>Guardian</b><small class="adminTag">管理员</small><small class="modeTag">'+(live.health.ClientMissing?'frpc 文件异常':live.health.ClockUnsafe?'请检查系统时间':data.stopped?'FRP 已停用':data.until?'维护模式':'')+'</small><div class="push"></div>'+btn('min',Minus,'最小化')+btn('max',Square,'最大化或还原')+btn('close',X,'关闭窗口')+'</header><div class="workspace"><nav>'+[Server,ArrowRightLeft,Cable,ShieldCheck,ScrollText,Settings].map((i,k)=>btn('nav'+k,i,nav[k],'',k===tab?'chosen':'')).join('')+'</nav>'+[home,all,forwards,healing,logs,settings][tab]()+'</div><footer>'+icon(ShieldCheck,16)+(data.stopped?'已停止 ':data.until?'维护中 ':'服务运行中 ')+icon(Server,15)+online.length+' / '+nodes().length+icon(ArrowRightLeft,15)+online.reduce((total,n)=>total+n.rules.filter(r=>ruleUp(n,r)).length,0)+' / '+count(nodes())+'<div class="push"></div>'+btn('power',Power,data.stopped?'启动 FRP':'停止 FRP',data.stopped?'启动 FRP':'停止 FRP')+btn('maint',Clock,'维护模式',data.until?'恢复守护':'维护')+icon(Clock,14)+'<time>'+clock()+'</time>'+btn('notify',Bell,'通知设置')+'</footer>'
  if(polling===true){const t=document.createElement('template');t.innerHTML=markup;patchStatus(root,t.content)}else root.innerHTML=markup
+ if(expanded&&$('.tgGroups')){$('.tgGroups').open=true;$('.tgPage').parentElement.scrollTop=noticeScroll}
  $('header').onmousedown=e=>{if(!e.target.closest('button')&&e.button===0)host?.postMessage('drag')}
  $('header').ondblclick=e=>{if(!e.target.closest('button'))host?.postMessage('max')}
  applyFilter()
@@ -252,7 +262,7 @@ function filterButton(action,label,on){return '<button class="filterToggle" aria
 function all(){return '<article><div class="head"><h2>全部隧道</h2><div class="push"></div>'+filterButton('problems','只看异常',problemsOnly)+search()+btn(nodes().length?'rule':'new',Plus,'添加',nodes().length?'添加隧道':'添加节点','primary')+'</div>'+order.filters(nodes(),esc)+table(true)+'</article>'}
 function logs(){return '<article><div class="head"><h2>连接日志</h2><div class="push"></div>'+filterButton('warnings','只看告警',warningsOnly)+search()+btn('export',Download,'导出日志','导出','outline')+'</div><div class="logs labels"><span>时间</span>状态<span>来源</span>事件</div><div class="scroll">'+data.logs.map(([t,n,m,w])=>'<div class="logs" data-warn="'+!!w+'" data-find="'+esc([t,n,m].join(' '))+'"><span>'+esc(t)+'</span><b class="tile '+(w?'warn':'c1')+'">'+icon(w?TriangleAlert:CheckCircle2)+'</b><span>'+esc(n)+'</span>'+esc(m)+'</div>').join('')+'</div></article>'}
 const prefs=['常规','连接恢复','通知','Wi-Fi 信息','关于'],items=['开机启动 frpc','登录后显示托盘图标','启动时最小化','关闭窗口时收至托盘','记住窗口尺寸','日志保留','断线自动重连','frpc 异常退出后重启','隧道健康检查','检测间隔','全部远程入口失联后重启电脑','持续断网后重启电脑','Telegram 通知','节点离线','连接恢复','电脑重启']
-function settings(){return '<section><h3>设置</h3>'+prefs.map((s,k)=>k===1?"":btn('pref'+k,[SlidersHorizontal,RefreshCw,Bell,Wifi,Info][k],s,s,group===k?'selected':'')).join('')+'</section><article><div class="head"><h2>'+prefs[group]+'</h2><div class="push"></div>'+(group===4?'':'<small>自动保存</small>')+'</div><div class="scroll">'+(group===4?about():group===3?wifiPanel(data,live,btn,esc,option,userWifi):'')+items.map((s,i)=>{if(i===0||Math.floor(i/6)!==group)return '';let v=data.opts[i];return '<div class="option"><b class="tile c'+i%3+'">'+icon([Power,Box,Minus,X,Monitor,History,RefreshCw,RotateCcw,Activity,Clock,CloudOff,Globe,Bell,TriangleAlert,CheckCircle2,Power][i])+'</b>'+s+'<div class="push"></div>'+(typeof v==='boolean'?'<button role="switch" aria-label="'+s+'" aria-checked="'+v+'" data-a="opt'+i+'"></button>':'<select data-opt="'+i+'">'+(i===5?['3 天','7 天','30 天']:i===9?['15 秒','30 秒','60 秒']:['关闭','1 小时','2 小时','6 小时','24 小时']).map(o=>'<option '+(o===v?'selected':'')+'>'+o+'</option>').join('')+'</select>')+'</div>'+(i===12?'<div class="option">'+btn('credentials',Pencil,'配置','配置令牌与外部监测','outline')+btn('test',Bell,'测试','发送测试','outline')+'</div>':'')}).join('')+'</div></article>'}
+function settings(){return '<section><h3>设置</h3>'+prefs.map((s,k)=>k===1?"":btn('pref'+k,[SlidersHorizontal,RefreshCw,Bell,Wifi,Info][k],s,s,group===k?'selected':'')).join('')+'</section><article><div class="head"><h2>'+prefs[group]+'</h2><div class="push"></div>'+(group===4||group===2?'':'<small>自动保存</small>')+'</div><div class="scroll">'+(group===2?telegramView(data,live,esc):group===4?about():group===3?wifiPanel(data,live,btn,esc,option,userWifi):'')+items.map((s,i)=>{if(i===0||i>=12||Math.floor(i/6)!==group)return '';let v=data.opts[i];return '<div class="option"><b class="tile c'+i%3+'">'+icon([Power,Box,Minus,X,Monitor,History,RefreshCw,RotateCcw,Activity,Clock,CloudOff,Globe,Bell,TriangleAlert,CheckCircle2,Power][i])+'</b>'+s+'<div class="push"></div>'+(typeof v==='boolean'?'<button role="switch" aria-label="'+s+'" aria-checked="'+v+'" data-a="opt'+i+'"></button>':'<select data-opt="'+i+'">'+(i===5?['3 天','7 天','30 天']:i===9?['15 秒','30 秒','60 秒']:['关闭','1 小时','2 小时','6 小时','24 小时']).map(o=>'<option '+(o===v?'selected':'')+'>'+o+'</option>').join('')+'</select>')+'</div>'}).join('')+'</div></article>'}
 
 function modal(title,body,fn,label='保存',restore){
  dlg.innerHTML='<form><h3>'+esc(title)+btn('cancel',X,'取消')+'</h3>'+body+'<output></output><div class="end">'+btn('cancel',X,'取消','取消','outline')+'<button class="primary">'+label+'</button></div></form>'
@@ -415,6 +425,7 @@ function act(a){
  if(['min','max','close'].includes(a)){host?.postMessage(a);return}
  if(dlg.open)dlg.close()
  let n=cur(),p=parseInt(a.match(/\d+/)?.[0]),j=+a.split('-')[1]
+ if(a.startsWith("tg-"))return openNotice(a.slice(3))
  if(a==='problems'||a==='warnings'){
  if(a==='problems')problemsOnly=!problemsOnly;else warningsOnly=!warningsOnly
  render();return
@@ -472,7 +483,7 @@ function act(a){
  case 'power':return modal(data.stopped?'启动 FRP':'停止 FRP','<p>'+(data.stopped?'恢复所有未暂停节点。':'所有 FRP 入口会断开，重启后仍保持停止。')+'</p>',()=>{data.stopped=!data.stopped},'确认')
  case 'credentials':return credentials()
  case 'repair':rpc('repair');toast('已请求安全修复');return
- case 'test':rpc('test');toast('请在连接日志查看发送结果');return
+ case 'test':rpc('test');toast('请在发送记录查看结果');return
  case 'maint':return modal('维护模式','<label>暂停自愈<select name="minutes"><option value="0">恢复守护</option><option value="15">15 分钟</option><option value="60">1 小时</option><option value="240">4 小时</option><option value="-1">至下次开机</option></select></label>',v=>{rpc('maintenance',{minutes:+v.minutes})})
 
  case 'export':{let link=document.createElement('a');link.href=URL.createObjectURL(new Blob([data.logs.map(l=>l.slice(0,3).join('  ')).join('\n')],{type:'text/plain'}));link.download='Guardian.log';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),2000);return}
@@ -507,4 +518,16 @@ function connectionMap(n){
  }).join('')+'<path d="M0 30H200"/><path class="packet core" pathLength="100" d="M0 30H200"/></svg>'
  return '<div class="path signalMap '+mode+(flowPaused?' still':'')+'">'+
  [Monitor,Server,Globe].map((i,k)=>'<div class="station"><b>'+icon(i,24)+'</b><span>'+labels[k]+'</span></div>').join(rail)+toggle+'</div>'
+}
+
+import {telegramView,openForm} from './telegram-view.js'
+function openNotice(id){
+ if(id==='now'){rpc('report');toast('请在发送记录查看结果');return}
+ if(id==='history'){
+ const rows=(live.notices||[]).map(x=>'<details><summary>'+esc(x.Time+' · '+x.Title+' · '+x.Result)+'</summary><p>'+esc(x.Body)+'</p></details>').join('')
+ dlg.innerHTML='<div class="tgHistory"><h3>发送记录'+btn('cancel',X,'关闭')+'</h3>'+(rows||'暂无发送记录')+'</div>'
+ dlg.showModal()
+ return
+ }
+ openForm(id,data,modal,esc,dlg)
 }

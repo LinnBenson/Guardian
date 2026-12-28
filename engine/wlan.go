@@ -17,6 +17,7 @@ var wlanFree = wlan.NewProc("WlanFreeMemory")
 var wlanActive atom.Bool
 
 type wifiInfo struct {
+	Signal    uint32
 	currentID windows.GUID
 	Profiles  []string
 	Current   string
@@ -121,6 +122,16 @@ func savedProfiles(h uintptr) (wifiInfo, []wlanTarget) {
 		if card.State == 1 && info.Current == "" {
 			info.Current = currentProfile(h, &card.ID)
 			info.currentID = card.ID
+			var size uint32
+			var ptr unsafe.Pointer
+			e, _, _ := wlan.NewProc("WlanQueryInterface").Call(h, uintptr(unsafe.Pointer(&card.ID)), 7, 0, uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&ptr)), 0)
+			if e == 0 && ptr != nil {
+				// WLAN_CONNECTION_ATTRIBUTES 中 wlanSignalQuality 的字节偏移。
+				if size >= 584 {
+					info.Signal = *(*uint32)(unsafe.Add(ptr, 580))
+				}
+				wlanFree.Call(uintptr(ptr))
+			}
 		}
 		var list unsafe.Pointer
 		e, _, _ := wlan.NewProc("WlanGetProfileList").Call(h, uintptr(unsafe.Pointer(&card.ID)), 0, uintptr(unsafe.Pointer(&list)))
@@ -195,7 +206,7 @@ func connectProfile(h uintptr, t wlanTarget) bool {
 
 // 原因在开始本轮恢复时固定，后续采样不完整不能抹掉回退资格。
 func canContinueWiFi(c Config, rev int64, h Health, path bool, guard bool) bool {
-	return c.Rev == rev && c.Heal.Wifi && !c.Stopped && c.Until == 0 && !guard && !h.Session && !h.FRP && (path || !h.Public)
+	return !h.ClockUnsafe && !h.ClientMissing && c.Rev == rev && c.Heal.Wifi && !c.Stopped && c.Until == 0 && !guard && !h.Session && !h.FRP && (path || !h.Public)
 }
 func wifiPermitted(rev int64, path bool) bool {
 	lock.Lock()

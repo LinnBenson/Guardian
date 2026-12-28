@@ -1,0 +1,20 @@
+{
+ "连接与隧道": {
+  "node":"节点离线","all":"全部节点离线","remote":"全部远程入口失效","rule":"隧道注册失败","auth":"服务器认证失败","occupied":"远端端口占用","local":"本地目标不可达","rdp":"远程桌面不可用","flap":"节点频繁掉线","latency":"节点延迟过高","first":"节点首次连接","recover":"故障恢复"
+ },
+ "自动修复": {
+  "exit":"frpc 异常退出","restart":"frpc 重启复检","repair":"自动修复复检","proxy":"端口转发状态","proxyFix":"转发修复复检","helper":"IP Helper 重启结果","switch":"Wi-Fi 自动切换结果","skip":"修复暂缓","limit":"修复受限","manual":"需要人工检查","start":"开始修复"
+ },
+ "电脑与守护服务": {
+  "boot":"电脑上线","service":"守护服务启动","rescue":"守护服务恢复","plan":"计划自动重启","cancel":"取消自动重启","failed":"重启请求失败","reboot":"自动重启后上线","dirty":"上次异常关机","power":"FRP 启停","maint":"维护状态变化","expiry":"维护即将结束","upgrade":"软件升级结果"
+ },
+ "网络环境": {
+  "internet":"互联网中断","wifi":"Wi-Fi 连接变化","ssid":"Wi-Fi 热点切换","adapter":"默认网络切换","ip":"本地地址变化","public":"公网地址变化","conflict":"IP 地址冲突","dns":"DNS 解析异常","gateway":"网关未响应","signal":"Wi-Fi 信号弱"
+ },
+ "系统健康": {
+  "disk":"磁盘空间不足","memory":"内存不足","cpu":"CPU 持续高负载","rdpService":"远程桌面服务异常","task":"恢复任务异常","config":"配置备份与恢复","clock":"系统时间异常","startup":"后台连续启动失败","missing":"核心程序不可用","engine":"后台资源异常","integrity":"程序文件异常"
+ },
+ "操作与安全": {
+  "login":"远程会话建立","logout":"远程会话结束","denied":"连续远程登录失败","nodes":"节点变更","rules":"隧道变更","forwards":"转发变更","guard":"自动守护关闭","settings":"通知配置变更"
+ }
+}

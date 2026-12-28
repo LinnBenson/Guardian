@@ -10,17 +10,21 @@ import (
 	"golang.org/x/sys/windows/svc/mgr"
 	"net"
 	"net/http"
-	"net/url"
+
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	atom "sync/atomic"
 	"time"
 	"unsafe"
 )
 
 type Health struct {
+	ClockUnsafe, ClientMissing                                  bool
+	FreeGB                                                      float64
+	MemoryLoad                                                  byte
 	DirectVia                                                   string
 	DirectUnknown                                               bool
 	sampled                                                     time.Time
@@ -131,11 +135,13 @@ func inspectLocal(h *Health) {
 	h.Admin = windows.GetCurrentProcessToken().IsElevated()
 	var free uint64
 	if windows.GetDiskFreeSpaceEx(nil, &free, nil, nil) == nil {
+		h.FreeGB = float64(free) / (1 << 30)
 		h.Disk = free > 1024*1024*1024
 	}
 	var mem [64]byte
 	mem[0] = 64
 	ok, _, _ := windows.NewLazySystemDLL("kernel32.dll").NewProc("GlobalMemoryStatusEx").Call(uintptr(unsafe.Pointer(&mem[0])))
+	h.MemoryLoad = mem[4]
 	h.Memory = ok != 0 && mem[4] < 95
 	_, e := os.Stat(filepath.Join(os.Getenv("SystemRoot"), "System32", "Tasks", "GuardianFRP Recovery"))
 	h.Task = e == nil
@@ -169,28 +175,18 @@ func inspectLocal(h *Health) {
 
 var web = &http.Client{Timeout: 8 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func telegram(c Config, msg string) {
-	if c.Bot == "" || c.Chat == "" {
+func pulse(u string, until int64, reported bool) {
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
 		return
 	}
-	name, _ := os.Hostname()
-	r, e := web.PostForm("https://api.telegram.org/bot"+c.Bot+"/sendMessage", url.Values{"chat_id": {c.Chat}, "text": {name + " · " + msg}})
-	if r != nil {
-		r.Body.Close()
+	if until != 0 {
+		req.Header.Set("X-Guardian-Maintenance", fmt.Sprint(until))
 	}
-	if e != nil || r.StatusCode != 200 {
-		record("通知", "Telegram 发送失败，请检查网络和配置", true)
-	} else {
-		record("通知", "Telegram 通知已发送", false)
+	if reported {
+		req.Header.Set("X-Guardian-Alert", "remote")
 	}
-}
-func notify(c Config, idx int, msg string) {
-	if c.Opts[12] == true && c.Opts[idx] == true {
-		go telegram(c, msg)
-	}
-}
-func pulse(u string) {
-	r, e := web.Get(u)
+	r, e := web.Do(req)
 	if r != nil {
 		r.Body.Close()
 	}
@@ -435,6 +431,7 @@ func reviewResult(key string, started time.Time, ok bool) {
 	if !ok {
 		msg = "修复后复检仍未通过，等待下一轮检查"
 	}
+	finishRepair(key, r.label, msg, ok)
 	record(r.label, msg, !ok)
 }
 
@@ -489,11 +486,14 @@ func measure() {
 		}
 		wg.Go(func() { s := check(n, v, h, c.Opts[8] == true, links); mu.Lock(); sample[n.Name] = s; mu.Unlock() })
 	}
-	via := internetVia(links)
+	var dateFailure atom.Bool
+	via := probeLinks(links, &dateFailure)
 	wg.Wait()
 	h.DirectVia = via
 	internet := via != ""
 
+	h.ClockUnsafe = checkClock(internet, dateFailure.Load(), last.ClockUnsafe)
+	h.ClientMissing = !clientReady()
 	h.Public = internet
 	for _, v := range sample {
 		if v.Connected {
@@ -526,11 +526,15 @@ func measure() {
 	timers.Stamp, timers.Uptime = now, uptimeSeconds()
 	h.Checked = time.Now().Unix()
 	auditRuntime(c, &h, now)
-	maint := c.Until < 0 || c.Until > h.Checked
-	if c.Until > 0 && !maint {
+	protectionEvents(last, h)
+	maint := leaseActive(c)
+	if c.Until != 0 && !maint {
+		cfg.Lease = MaintenanceLease{}
 		cfg.Until = 0
+		policyFlags()
 		cfg.Rev++
 		cfg.save()
+		emit("maint", "维护结束，恢复守护")
 		record("维护", "维护已结束，恢复守护", false)
 	}
 	if networkChanged(last, h) {
@@ -604,14 +608,12 @@ func measure() {
 					msg = s.Issue
 				}
 				record(k, msg, true)
-				notify(c, 13, k+" · "+msg)
 				b, _ := json.Marshal(map[string]any{"at": h.Checked, "node": k, "probe": s, "host": h})
 				atomic("data/incident-"+n.IP+".json", b)
 			}
 		} else {
 			if failures[k] >= threshold {
 				record(k, "远程入口已恢复", false)
-				notify(c, 14, k+" 已恢复")
 			}
 			failures[k] = 0
 		}
@@ -637,7 +639,7 @@ func measure() {
 		signal()
 		return
 	}
-	if known && !maint && !h.Warming && !wlanActive.Load() && now >= resumeUntil && h.Online && (timers.DownSince == 0 && (timers.LinkSince == 0 || now-timers.LinkSince >= 30)) && !h.Session && c.Opts[6] == true {
+	if !h.ClientMissing && known && !maint && !h.Warming && !wlanActive.Load() && now >= resumeUntil && h.Online && (timers.DownSince == 0 && (timers.LinkSince == 0 || now-timers.LinkSince >= 30)) && !h.Session && c.Opts[6] == true {
 		for _, n := range c.Nodes {
 			k := n.Name
 			v, ok := sample[k]
@@ -651,6 +653,7 @@ func measure() {
 				continue
 			}
 			if allowed("node/"+k, 300) {
+				emit("start", k+" · 单独重连")
 				record(k, "连续检测失败，单独重连此节点", true)
 				stopWorker(k)
 				reconcile()
@@ -673,16 +676,19 @@ func measure() {
 	}
 	if (!h.Disk || !h.Memory) && allowed("resources", 3600) {
 		record("资源", "可用磁盘或内存不足", true)
-		notify(c, 13, "可用磁盘或内存不足")
+
 	}
 	kind := recoveryKind(internet, h.FRP, hosts)
 	if reachable > 0 {
 		kind = ""
 	}
-	h.assess(c, now, threshold, kind, h.Warming || maint || c.Stopped || h.Session || incomplete || time.Since(started) > 30*time.Second)
+	unsafeRecovery := h.ClockUnsafe || h.ClientMissing || !mirrorOK
+	h.assess(c, now, threshold, kind, unsafeRecovery || h.Warming || maint || c.Stopped || h.Session || incomplete || time.Since(started) > 30*time.Second)
 
 	reboot := false
-	if known && !h.Warming || maint || c.Stopped {
+	if unsafeRecovery {
+		timers.decide(c, now, false, 0, 0, h.Session, true)
+	} else if known && !h.Warming || maint || c.Stopped {
 		if incomplete && !maint && !c.Stopped {
 			outage(&timers.Internet, &timers.NetPause, now, !h.Online)
 			mark(&timers.DownSince, now, !h.Online)
@@ -710,12 +716,24 @@ func measure() {
 		pending.due = time.Now().Add(time.Minute)
 		time.AfterFunc(time.Minute, signal)
 		record("守护", "持续失联达到阈值，将在一分钟后复检", true)
-		notify(c, 15, "持续失联，将在一分钟后复检并尝试重启")
+		reason := "全部远程入口失联"
+		since := h.RemoteSince
+		if !h.Online {
+			reason = "互联网连接中断"
+			since = h.NetSince
+		}
+		if since > 0 {
+			reason += " · 已持续 " + (time.Duration(h.Checked-since) * time.Second).String()
+		}
+		emit("plan", reason+"\n一分钟后复检，仍符合重启条件时将重启电脑")
 	case "cancel":
+		emit("cancel", "复检条件变化，已取消重启")
 		record("守护", "状态已变化，取消自动重启", false)
 	case "confirm":
 		if !remoteSession() && allowed("restart-request", 900) {
 			confirmRestart(now)
+		} else {
+			emit("cancel", "活动远程会话或重启频率保护生效")
 		}
 	}
 	h.Pending = !pending.due.IsZero()
@@ -727,6 +745,9 @@ func measure() {
 	h.sampled = started
 	h.rdpVerified = reachable > 0
 	health = h
+	if !maint && !h.Warming && known && !incomplete {
+		observe(c, h, sample, targets, reachable, threshold)
+	}
 	b, _ := json.Marshal(timers)
 	atomic("data/timers.json", b)
 	if allowed("clean", 3600) {
@@ -744,24 +765,32 @@ func confirmRestart(now int64) {
 	timers.Blocked = true
 	b, _ := json.Marshal(timers)
 	if atomic("data/timers.json", b) != nil {
+		emit("cancel", "无法写入重启保护记录")
 		record("守护", "无法保存重启保护记录，本次取消重启", true)
-	} else if system("shutdown.exe", "/r", "/t", "0", "/c", "Guardian 持续失联恢复") == nil {
+	} else if requestRestart() {
 		return
 	} else {
+		os.Remove("data/reboot.pending")
+		emit("failed", "系统未接受重启请求")
 		record("守护", "系统未接受重启请求，至少 15 分钟后再复检", true)
 	}
 	timers.Blocked = false
 	timers.LastBoot = previous
+}
+func requestRestart() bool {
+	atomic("data/reboot.pending", []byte(fmt.Sprint(bootID())))
+	return system("shutdown.exe", "/r", "/t", "0", "/c", "Guardian 持续失联恢复") == nil
 }
 func monitor() {
 	go func() {
 		for {
 			lock.Lock()
 			u := cfg.Pulse
-			pause := cfg.Until != 0
+			until := displayUntil(cfg)
+			reported := remoteReported.Load()
 			lock.Unlock()
-			if u != "" && !pause {
-				go pulse(u)
+			if u != "" {
+				go pulse(u, until, reported)
 			}
 			time.Sleep(time.Minute)
 		}

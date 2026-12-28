@@ -101,9 +101,9 @@ func stopRejected(err error) bool {
 }
 func supervise() (err error) {
 	if e := load(); e != nil {
-		return e
+		cfg = safeSettings()
 	}
-	if !cfg.Heal.Watch || maintenanceActive(cfg.Until, time.Now().Unix(), bootID()) {
+	if !cfg.Heal.Watch || leaseActive(cfg) {
 		return nil
 	}
 	m, e := mgr.Connect()
@@ -133,6 +133,7 @@ func supervise() (err error) {
 			atomic("data/recovery-result", []byte(msg))
 		}()
 		if err = s.Start(); err != nil {
+			startupResult(true)
 			return err
 		}
 		return verifyService(s)
@@ -167,7 +168,7 @@ func supervise() (err error) {
 	if e != nil {
 		return e
 	}
-	if latest.ProcessId != st.ProcessId || latest.State != svc.Running || !cfg.Heal.Watch || maintenanceActive(cfg.Until, time.Now().Unix(), bootID()) || remoteSession() {
+	if latest.ProcessId != st.ProcessId || latest.State != svc.Running || !cfg.Heal.Watch || leaseActive(cfg) || remoteSession() {
 		return nil
 	}
 	if stale && !heartbeatStale(st.ProcessId) {
@@ -246,7 +247,7 @@ func supervise() (err error) {
 	if e = load(); e != nil {
 		return e
 	}
-	if !cfg.Heal.Watch || maintenanceActive(cfg.Until, time.Now().Unix(), bootID()) || remoteSession() {
+	if !cfg.Heal.Watch || leaseActive(cfg) || remoteSession() {
 		return errors.New("已暂停恢复")
 	}
 	if upgrading() {

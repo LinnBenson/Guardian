@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,9 @@ import (
 )
 
 type Diagnosis struct {
+	Adapter, Term                                                       string
+	Dirty, Denied                                                       int64
+	CPU                                                                 int
 	Power, Standby                                                      string
 	Checked                                                             int64
 	Card, Gateway, DNS, Task, Desktop, Conflict, Event, EventTime, Peer string
@@ -69,6 +73,7 @@ try{
  $routes=@(Get-NetRoute -DestinationPrefix '0.0.0.0/0'|Where-Object {$_.NextHop -ne '0.0.0.0' -and $_.InterfaceIndex -in $cards.ifIndex}|Sort-Object {$_.RouteMetric+$_.InterfaceMetric})
  if(!$routes.Count){$r.Gateway='none'}else{
  $r.Gateway='silent'
+ $r.Adapter=[string]$routes[0].InterfaceIndex
  foreach($route in ($routes|Select-Object -First 3)){
  $p=New-Object Net.NetworkInformation.Ping
  try{if($p.Send($route.NextHop,750).Status -eq 'Success'){$r.Gateway='ok';break}}catch{}finally{$p.Dispose()}
@@ -90,6 +95,15 @@ try{
  }catch{
  try{if(Resolve-DnsName www.baidu.com -Type A -DnsOnly -QuickTimeout -ErrorAction Stop){$r.DNS='ok'}}catch{$r.DNS='failed'}
  }
+try{$r.Term=[string](Get-Service TermService -ErrorAction Stop).Status}catch{}
+try{$r.CPU=[int](Get-CimInstance Win32_Processor | Measure-Object LoadPercentage -Average).Average}catch{}
+try{$r.Dirty=[long](Get-WinEvent -FilterHashtable @{LogName='System';ProviderName='EventLog';Id=6008;StartTime=(Get-Date).AddHours(-24)} -MaxEvents 1 -ErrorAction SilentlyContinue).RecordId}catch{}
+if($auditRemote){
+ try{
+ $failures=@(Get-WinEvent -FilterHashtable @{LogName='Security';Id=4625;StartTime=(Get-Date).AddMinutes(-5)} -MaxEvents 256 -ErrorAction SilentlyContinue|Where-Object {$_.Properties[10].Value -eq 10})
+ if($failures.Count -ge 5){$r.Denied=[long]$failures[0].RecordId}
+ }catch{}
+}
 $r|ConvertTo-Json -Compress
 `
 
@@ -97,7 +111,11 @@ func collectDiagnosis() Diagnosis {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	path := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	out, err := exec.CommandContext(ctx, path, "-NoProfile", "-NonInteractive", "-Command", inspectNetwork).Output()
+	script := inspectNetwork
+	if enabled(currentConfig(), "denied") {
+		script = "$auditRemote=$true;" + script
+	}
+	out, err := exec.CommandContext(ctx, path, "-NoProfile", "-NonInteractive", "-Command", script).Output()
 	var d Diagnosis
 	if err != nil || json.Unmarshal(out, &d) != nil || d.Task == "" {
 		d.Failed = true
@@ -113,6 +131,21 @@ func diagnosticLoop() {
 		lock.Lock()
 		old := diagnosis
 		diagnosis = d
+		if !d.Failed {
+			if old.Adapter != "" && d.Adapter != "" && old.Adapter != d.Adapter {
+				emit("adapter", "首选物理网卡已变化")
+			}
+			if d.Denied > 0 && old.Denied == 0 {
+				emit("denied", "5 分钟内至少 5 次远程交互式登录失败")
+			}
+			if d.Dirty > 0 && old.Dirty != d.Dirty {
+				v := fmt.Sprint(d.Dirty)
+				if b, _ := os.ReadFile("data/dirty-id"); string(b) != v {
+					emit("dirty", "过去 24 小时记录到异常关机")
+					atomic("data/dirty-id", []byte(v))
+				}
+			}
+		}
 		c := cfg
 		kind := ""
 		if !d.Failed && d.DNS == "failed" && health.Public && c.Heal.Wifi && !c.Stopped && c.Until == 0 && !health.Session && !wlanActive.Load() {
@@ -132,7 +165,6 @@ func diagnosticLoop() {
 		}
 		if !d.Failed && old.Checked != 0 && d.Task != old.Task && (d.Task == "disabled" || d.Task == "late" || d.Task == "unknown") {
 			record("体检", "后台恢复任务不可用或执行超时，请检查任务计划程序", true)
-			notify(c, 13, "后台恢复任务异常，请检查任务计划程序")
 		}
 		if d.Failed {
 			if !old.Failed {
@@ -142,14 +174,14 @@ func diagnosticLoop() {
 			if d.Conflict != "" && d.Conflict != "clear" && d.Conflict != "unknown" && d.Conflict != old.Conflict {
 				msg := "系统检测到 IP 地址冲突：" + d.Conflict
 				record("网络", msg, true)
-				notify(c, 13, msg)
 			} else if d.Event != "" && d.Event != old.Event {
 				b, _ := os.ReadFile("data/conflict-id")
 				if string(b) != d.Event {
 					msg := "过去 24 小时有 IP 冲突记录，系统提供的地址信息：" + d.Peer
 					record("网络", msg, true)
 					if atomic("data/conflict-id", []byte(d.Event)) == nil && old.Checked != 0 {
-						notify(c, 13, msg)
+						emit("conflict", "过去 24 小时记录到 IP 冲突")
+
 					}
 				}
 			}

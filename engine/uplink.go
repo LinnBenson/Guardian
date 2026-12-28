@@ -130,7 +130,7 @@ func radioOn(h uintptr, id *windows.GUID, enable bool) string {
 func linkAllowed(rev int64) bool {
 	lock.Lock()
 	defer lock.Unlock()
-	return cfg.Rev == rev && !cfg.Stopped && cfg.Until == 0
+	return health.Checked != 0 && !health.ClockUnsafe && !health.ClientMissing && cfg.Rev == rev && !cfg.Stopped && cfg.Until == 0
 }
 func checkRadio(cards []adapter, c Config, repair bool) string {
 	if airplane() {

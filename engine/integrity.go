@@ -111,19 +111,22 @@ func auditRuntime(c Config, h *Health, now int64) {
 	if h.Resources.Warning && allowed("engine-resource", 3600) {
 		msg := fmt.Sprintf("后台资源持续偏高，私有内存 %d MB，句柄 %d，线程 %d", h.Resources.MB, h.Resources.Handles, h.Resources.Threads)
 		record("资源", msg, true)
-		notify(c, 13, msg)
+		emit("engine", msg)
 	}
 	if allowed("settings-audit", 300) {
 		ok, msg := checkCopies(c)
 		if msg != "" && (ok || mirrorOK || allowed("bad-settings", 3600)) {
 			record("配置", msg, !ok)
-			if !ok {
-				notify(c, 13, msg)
-			}
+			emit("config", msg)
 		}
 		mirrorOK = ok
 	}
 	if b, e := os.ReadFile("data/recovery-result"); e == nil && os.Remove("data/recovery-result") == nil {
+		if strings.Contains(string(b), "程序") {
+			emit("integrity", string(b))
+		} else {
+			emit("rescue", string(b))
+		}
 		record("后台守护", string(b), strings.Contains(string(b), "未完成"))
 	}
 }

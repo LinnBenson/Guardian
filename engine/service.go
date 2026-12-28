@@ -114,7 +114,7 @@ func snapshot() map[string]any {
 	for port, l := range listeners {
 		active[port] = len(l.slots)
 	}
-	return map[string]any{"activeForwards": active, "ports": reports, "config": c, "states": m, "logs": logs, "health": health, "failures": bindErrors, "telegram": cfg.Bot != "", "heartbeat": cfg.Pulse != "", "maintenance": cfg.Until, "uplink": uplink, "manualWifi": manual, "wifiHistory": wifiHistory, "wireless": wireless, "switching": wlanActive.Load(), "mirror": mirrorOK, "diagnosis": diagnosis}
+	return map[string]any{"degraded": degraded, "notices": history.Load(), "activeForwards": active, "ports": reports, "config": c, "states": m, "logs": logs, "health": health, "failures": bindErrors, "telegram": cfg.Bot != "", "heartbeat": cfg.Pulse != "", "maintenance": displayUntil(cfg), "uplink": uplink, "manualWifi": manual, "wifiHistory": wifiHistory, "wireless": wireless, "switching": wlanActive.Load(), "mirror": mirrorOK, "diagnosis": diagnosis}
 }
 
 var trigger = make(chan struct{}, 1)
@@ -126,6 +126,9 @@ func signal() {
 	}
 }
 func apply(r request) error {
+	if degraded && r.Op != "get" {
+		return errors.New("配置不可用，正在只读诊断，每 30 秒自动重试")
+	}
 	switch r.Op {
 	case "get":
 		return nil
@@ -172,11 +175,14 @@ func apply(r request) error {
 		portSignal(false)
 		signal()
 		return nil
-	case "test":
+	case "test", "report":
 		if cfg.Bot == "" {
 			return errors.New("请先配置 Telegram")
 		}
-		go telegram(cfg, "Guardian 测试通知")
+		if cfg.Opts[12] != true {
+			return errors.New("请先启用 Telegram")
+		}
+		emit(r.Op, "发送测试成功")
 		return nil
 	case "retry":
 		if workers[r.Name] == nil {
@@ -196,13 +202,16 @@ func apply(r request) error {
 		return nil
 	case "maintenance":
 		c := cfg
+		c.Lease = MaintenanceLease{}
 		switch r.Minutes {
 		case 0:
 			c.Until = 0
 		case 15, 60, 240:
 			c.Until = time.Now().Add(time.Duration(r.Minutes) * time.Minute).Unix()
+			c.Lease = newLease(int64(r.Minutes) * 60)
 		case -1:
 			c.Until = -bootID()
+			c.Lease = newLease(-1)
 		default:
 			return errors.New("维护时长无效")
 		}
@@ -211,6 +220,7 @@ func apply(r request) error {
 			return e
 		}
 		cfg = c
+		emit("maint", maintenanceText(c))
 		requestLinks()
 		policyFlags()
 		portSignal(false)
@@ -226,6 +236,7 @@ func apply(r request) error {
 			return errors.New("配置已更新，请刷新后重试")
 		}
 		c.Until = cfg.Until
+		c.Lease = cfg.Lease
 		c.Rev++
 		if c.Bot == "" {
 			c.Bot = cfg.Bot
@@ -299,6 +310,7 @@ func apply(r request) error {
 				previous[n.Name] = &prior
 			}
 		}
+		auditChanges(cfg, c)
 		cfg = c
 		requestLinks()
 		reconcile()
@@ -349,9 +361,16 @@ type service struct{}
 
 func (service) Execute(_ []string, ch <-chan svc.ChangeRequest, status chan<- svc.Status) (bool, uint32) {
 	status <- svc.Status{State: svc.StartPending}
+	started := false
+	defer func() {
+		if !started {
+			startupResult(true)
+		}
+	}()
 	loadProfileHistory()
-	if loadSettings(true) != nil {
-		return true, 2
+	degraded = !bootSettings()
+	if degraded {
+		cfg = safeSettings()
 	}
 	owner, e := os.ReadFile("data/owner")
 	if e != nil {
@@ -365,9 +384,8 @@ func (service) Execute(_ []string, ch <-chan svc.ChangeRequest, status chan<- sv
 	if _, e := ownJob(); e != nil {
 		return true, 5
 	}
-	if cfg.Until < 0 && abs(-cfg.Until-bootID()) > 10 {
-		cfg.Until = 0
-		cfg.save()
+	if !degraded {
+		normalizeMaintenance()
 	}
 	b, _ := os.ReadFile("data/events.json")
 	json.Unmarshal(b, &logs)
@@ -378,15 +396,30 @@ func (service) Execute(_ []string, ch <-chan svc.ChangeRequest, status chan<- sv
 	for _, f := range files {
 		os.Remove(f)
 	}
+	initNotices()
 	record("Guardian", "守护服务启动", false)
+	started = true
+	startupResult(false)
+	if degraded {
+		msg := "所有可信配置均不可用，已暂停连接和自愈，每 30 秒重试。请检查数据目录权限和备份"
+		record("配置", msg, true)
+		emit("config", msg)
+	} else if fromSnapshot {
+		record("配置", "已从最近一次验证快照恢复", true)
+		emit("config", "主配置和恢复副本均异常，已恢复最近一次校验通过的快照")
+	}
 	if usedMirror {
 		record("配置", "主配置不可用，已从最近一次有效的加密配置启动", true)
 	}
-	if !mirrorOK {
+	if !mirrorOK && !degraded {
 		record("配置", "未能同步配置副本，请检查数据目录和可用空间", true)
 	}
 	lock.Lock()
-	reconcile()
+	if degraded {
+		go retrySettings()
+	} else {
+		beginMonitoring()
+	}
 	lock.Unlock()
 	go func() {
 		for {
@@ -397,10 +430,9 @@ func (service) Execute(_ []string, ch <-chan svc.ChangeRequest, status chan<- sv
 			go handle(c)
 		}
 	}()
-	go monitorLinks()
-	go diagnosticLoop()
-	go monitor()
-	go watchPorts()
+	go deliverLoop()
+	go queryLoop()
+
 	running := svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown | svc.AcceptPowerEvent}
 	status <- running
 	for s := range ch {

@@ -27,7 +27,7 @@ var maintenanceUntil atom.Int64
 func policyFlags() { autoRestart.Store(cfg.Opts[7] == true); maintenanceUntil.Store(cfg.Until) }
 func pauseRecovery() bool {
 	u := maintenanceUntil.Load()
-	return !autoRestart.Load() || u < 0 || u > time.Now().Unix()
+	return !autoRestart.Load() || u != 0
 }
 
 var binaryPath string
@@ -70,6 +70,9 @@ type State struct {
 }
 
 func verify(n Node) error {
+	if clientDigest != "" && !clientReady() {
+		return errors.New("frpc.exe 缺失或校验失败，请检查安装文件")
+	}
 	p := "data/check.json"
 	defer os.Remove(p)
 	if e := atomic(p, n.config()); e != nil {
@@ -111,6 +114,14 @@ func (w *Worker) line(n Node, v string) {
 		}
 	case strings.Contains(v, "start error") || strings.Contains(v, "start proxy error"):
 		w.problem = "隧道注册失败，请检查远端端口"
+		if strings.Contains(v, "port already used") || strings.Contains(v, "address already in use") {
+			w.problem = "远端端口被占用"
+		}
+		for _, r := range n.Rules {
+			if strings.Contains(v, "["+r.Name+"]") {
+				delete(w.reg, r.Name)
+			}
+		}
 	case strings.Contains(v, "login to server failed") || strings.Contains(v, "connect to server error") || strings.Contains(v, "try to reconnect") || strings.Contains(v, "login to the server failed"):
 		w.logged = false
 		w.reg = nil
@@ -127,6 +138,17 @@ func (w *Worker) run(ctx context.Context, n Node) {
 	retrying := false
 	delay := 3 * time.Second
 	for ctx.Err() == nil {
+		if !clientReady() {
+			w.mu.Lock()
+			w.problem = "frpc.exe 缺失或校验失败"
+			w.mu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(30 * time.Second):
+				continue
+			}
+		}
 		start := time.Now()
 		e := atomic(p, n.config())
 		cmd := exec.CommandContext(ctx, binaryPath, "-c", p)
@@ -185,6 +207,7 @@ func (w *Worker) run(ctx context.Context, n Node) {
 		} else if err != nil {
 			msg = "无法启动 frpc，请检查程序文件和执行权限"
 		}
+		emit("exit", n.Name+" · "+msg)
 		record(n.Name, msg, true)
 		select {
 		case <-ctx.Done():
@@ -199,6 +222,7 @@ func (w *Worker) run(ctx context.Context, n Node) {
 			}
 		}
 		retrying = true
+		emit("start", n.Name+" · 重启 frpc")
 		record(n.Name, "正在重新启动 frpc", false)
 		delay = min(delay*2, time.Minute)
 	}

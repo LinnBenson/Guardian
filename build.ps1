@@ -9,8 +9,9 @@ if(!(Test-Path "$sdk\lib\net462")){
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item "$sdk\lib\net462\Microsoft.Web.WebView2.Core.dll","$sdk\lib\net462\Microsoft.Web.WebView2.WinForms.dll","$sdk\runtimes\win-x64\native\WebView2Loader.dll",icon.png,index.html,style.css dist -Force
 $env:GOARCH="amd64"
+$frpcHash=(Get-FileHash -LiteralPath vendor-bin\frpc.exe -Algorithm SHA256).Hash.ToLowerInvariant()
 Push-Location engine
-try{go build -trimpath -o ..\dist\Guardian.Engine.exe .;if($LASTEXITCODE){throw 'engine build failed'}}finally{Pop-Location}
+try{go build -trimpath -ldflags "-X main.clientDigest=$frpcHash" -o ..\dist\Guardian.Engine.exe .;if($LASTEXITCODE){throw 'engine build failed'}}finally{Pop-Location}
 Copy-Item vendor-bin\frpc.exe,vendor-bin\frp-LICENSE.txt,engine\network.ps1 dist -Force
 [IO.File]::WriteAllText((Resolve-Path dist\network.ps1).Path,(Get-Content engine\network.ps1 -Raw -Encoding UTF8),[Text.UTF8Encoding]::new($true))
 node_modules\.bin\esbuild.cmd app.js --bundle --minify --outfile=dist/app.js

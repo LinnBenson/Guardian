@@ -56,8 +56,10 @@ function Repair-GuardianFiles($root){
  $ErrorActionPreference='Stop'
  $changes=@()
  $issues=@()
- $critical=@('Guardian.Engine.exe','frpc.exe')
+ $critical=@('Guardian.Engine.exe')
  foreach($name in ($critical+@((Get-GuardianFiles)|Where-Object {$_ -notin $critical}))){
+  # frpc 由服务独立校验并告警，绝不循环写回可能已隔离的程序。
+  if($name -eq 'frpc.exe'){continue}
   try{
    $dest=Join-Path $root $name
    $copy=Join-Path $dir $name
@@ -100,7 +102,7 @@ function Invoke-GuardianRecovery($root){
   $slot=[IO.File]::ReadAllText("$root\data\release-slot")
   if($slot -cnotin 'A','B'){throw}
   $m=[IO.File]::ReadAllText("$root\data\release-$slot\manifest.json")|ConvertFrom-Json
-  foreach($name in 'Guardian.Engine.exe','frpc.exe'){
+  foreach($name in @('Guardian.Engine.exe')){
    Assert-GuardianPath "$root\$name"
    if((Get-FileHash -LiteralPath "$root\$name").Hash -ne $m.$name){throw}
   }

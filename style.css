@@ -195,3 +195,45 @@ section button:is(.node,[data-a^="pref"]).selected{background:white;color:var(--
 .wifiRow.priority span{min-width:0}
 .wifiResult{color:#236d65;overflow-wrap:anywhere}
 .wifiResult.failed{color:#a74e13}
+
+dialog .tgForm,.tgHistory{max-height:80vh;overflow:auto}
+dialog .tgForm .tgCheck{display:flex;flex-direction:row;align-items:center;gap:10px;cursor:pointer;min-height:28px}
+dialog .tgCheck input{appearance:auto;width:17px;height:17px;margin:0;accent-color:#2670cb}
+.tgHistory{padding:20px;width:min(510px,75vw);overflow-wrap:anywhere}
+.tgHistory details{padding:10px 0;border-bottom:1px solid #8884}
+.tgHistory summary{cursor:pointer}
+.tgHistory p{white-space:pre-line}
+
+/* 通知主页仅展示常用入口，事件列表按需展开。 */
+.tgPage{padding:2px 22px 24px;display:grid;gap:12px;container-type:inline-size}
+.tgCard{border:1px solid var(--line);border-radius:14px;background:white;overflow:hidden}
+.tgTop{background:linear-gradient(112deg,#edf5ff,#f7f9ff);border-color:#dce8fc;padding:17px 19px}
+.tgIntro,.tgActions,.tgSchedule{display:flex;align-items:center;gap:12px}
+.tgIntro>b{background:#267bd9;color:white;border-radius:13px;display:grid;place-items:center;width:42px;height:42px;flex:none}
+.tgIntro>div,.tgRow span{flex:1;min-width:0;text-align:left;overflow-wrap:anywhere}
+.tgIntro strong{font-size:17px}
+.tgPage small{display:block;margin-top:4px;color:var(--muted);font-size:12px;white-space:normal}
+.tgActions{margin:14px 0 0 54px;flex-wrap:wrap;gap:8px}
+.tgPage button:disabled{opacity:.48;cursor:default}
+.tgRow{width:100%;padding:14px 19px;gap:15px;border-radius:0;color:inherit;justify-content:flex-start}
+.tgRow svg{flex:none;color:var(--blue)}
+.tgRow svg:last-child{color:#7c90aa}
+.tgRow:hover,.tgGroups summary:hover{background:#f5f8ff}
+.tgRow:focus-visible,.tgGroups summary:focus-visible{outline:2px solid var(--blue);outline-offset:-3px}
+.tgRow+.tgRow,.tgGroups{border-top:1px solid var(--line)}
+.tgSchedule{padding-right:17px}
+.tgSchedule .tgRow{flex:1}
+.tgGroups summary{padding:11px 20px 11px 52px;font-size:13px;color:var(--blue);cursor:pointer}
+.tgGroups .tgRow{padding:9px 20px 9px 34px}
+.tgGroups .tgRow span{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.tgGroups .tgRow strong{font-weight:400}
+.tgGroups .tgRow small{margin:0}
+dialog .tgForm{width:min(460px,88vw);gap:14px}
+.tgForm [hidden]{display:none!important}
+.tgTimes,.tgChoices{display:grid;gap:10px}
+.tgChoices{gap:0}
+.tgChoices .tgCheck{padding:9px 2px;border-bottom:1px solid var(--line)}
+.tgForm .tgCheck input:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+.tgForm small{line-height:1.65;white-space:normal}
+@container(max-width:380px){.tgActions{margin-left:0}.tgSchedule{flex-wrap:wrap;padding:0;gap:0}.tgSchedule .tgRow{flex-basis:100%}.tgSchedule .outline{margin:0 0 12px 18px}}
+@media(forced-colors:active){.tgCard,.tgCheck input,.tgRow{border:1px solid ButtonText}.tgIntro>b,.tgRow svg{color:CanvasText}}

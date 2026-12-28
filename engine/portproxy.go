@@ -342,7 +342,7 @@ func matchWSL(r proxyRule, old wslBinding, rows []wslInfo) (wslBinding, string) 
 func currentPolicy() (bool, bool, bool) {
 	lock.Lock()
 	defer lock.Unlock()
-	return cfg.Heal.Windows, cfg.Heal.WSL, cfg.Until < 0 || cfg.Until > time.Now().Unix()
+	return cfg.Heal.Windows, cfg.Heal.WSL, leaseActive(cfg)
 }
 func watchPorts() {
 	links := map[string]wslBinding{}
@@ -536,9 +536,20 @@ func watchPorts() {
 				reports = next
 				lock.Unlock()
 				for id, s := range next {
+					if s.Recovery != prev[id].Recovery && s.Recovery != "" {
+						if strings.Contains(s.Recovery, "会话") || strings.Contains(s.Recovery, "保护") {
+							emit("skip", s.Recovery)
+						} else if strings.Contains(s.Recovery, "退避") || strings.Contains(s.Recovery, "限制") {
+							emit("limit", s.Recovery)
+						}
+					}
 					if attempted[id] {
+						emit("proxyFix", fmt.Sprintf("端口 %d · %s", s.Port, s.Status))
 						record("端口转发", addr(s.Bind, s.Port)+" 修复后复检 · "+s.Status, s.Status != "正常")
 					} else if prev[id].Status != s.Status {
+						if prev[id].Status != "" || s.Status != "正常" {
+							emit("proxy", fmt.Sprintf("端口 %d · %s", s.Port, s.Status))
+						}
 						record("端口转发", addr(s.Bind, s.Port)+" · "+s.Status, s.Status != "正常")
 					}
 				}

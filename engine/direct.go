@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"math/bits"
 	"net"
+	atom "sync/atomic"
 	"syscall"
 	"time"
 
@@ -75,15 +76,22 @@ var mainlandTargets = []tlsTarget{
 }
 
 func tlsProbe(ctx context.Context, target tlsTarget, index int) bool {
+	return probeTLS(ctx, target, index, nil)
+}
+func probeTLS(ctx context.Context, target tlsTarget, index int, bad *atom.Bool) bool {
 	dial := tls.Dialer{NetDialer: linkDialer(index), Config: &tls.Config{MinVersion: tls.VersionTLS12, ServerName: target.serverName}}
 	c, err := dial.DialContext(ctx, "tcp4", target.address)
 	if err != nil {
+		if bad != nil && dateError(err) {
+			bad.Store(true)
+		}
 		return false
 	}
 	c.Close()
 	return true
 }
-func internetVia(links []physicalLink) string {
+func internetVia(links []physicalLink) string { return probeLinks(links, nil) }
+func probeLinks(links []physicalLink, bad *atom.Bool) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
 	result := make(chan string, len(links)*len(mainlandTargets))
@@ -102,7 +110,7 @@ func internetVia(links []physicalLink) string {
 					case <-time.After(time.Duration(i) * 350 * time.Millisecond):
 					}
 				}
-				if tlsProbe(ctx, target, link.index) {
+				if probeTLS(ctx, target, link.index, bad) {
 					result <- link.name
 				} else {
 					result <- ""

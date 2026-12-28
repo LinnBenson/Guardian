@@ -2,10 +2,10 @@ Unicode True
 !include "x64.nsh"
 !include "MUI2.nsh"
 Name "Guardian"
-VIProductVersion "1.1.5.0"
+VIProductVersion "1.2.1.0"
 VIAddVersionKey "ProductName" "Guardian"
-VIAddVersionKey "ProductVersion" "1.1.5"
-VIAddVersionKey "FileVersion" "1.1.5"
+VIAddVersionKey "ProductVersion" "1.2.1"
+VIAddVersionKey "FileVersion" "1.2.1"
 VIAddVersionKey "FileDescription" "Guardian Installer"
 OutFile "Guardian-Setup-x64.exe"
 RequestExecutionLevel admin
@@ -14,7 +14,7 @@ SetCompressor /SOLID lzma
 ShowInstDetails show
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TEXT "Guardian 1.1.5 已安装。请从开始菜单打开 Guardian。"
+!define MUI_FINISHPAGE_TEXT "Guardian 1.2.1 已安装。请从开始菜单打开 Guardian。"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_LANGUAGE "SimpChinese"
 Section "Guardian"

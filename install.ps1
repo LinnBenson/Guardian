@@ -67,6 +67,7 @@ try{
  New-Service -Name $svc -BinaryPathName ('"'+$engine+'"') -DisplayName 'Guardian' -StartupType Manual -Description 'Guardian 节点、隧道和远程桌面可用性监测'|Out-Null
  $created=$true
  Native sc.exe @('failure',$svc,'reset=','86400','actions=','restart/5000/restart/20000/restart/60000')
+ Native sc.exe @('failureflag',$svc,'1')
  Save-GuardianSlot $root $root A
  Set-GuardianSlot $root A
  Register-GuardianTasks $root
