@@ -353,7 +353,11 @@ func watchPorts() {
 	}
 	last := map[string]time.Time{}
 	plan := portPlan{}
-	held := map[string]proxyRule{}
+	snap, _ := readHelperSnapshot(time.Now())
+	held := snap.Retries
+	if held == nil {
+		held = helperRetries{}
+	}
 	var previousPID int
 	var verify map[string]proxyReport
 	force := false
@@ -372,15 +376,16 @@ func watchPorts() {
 				clear(plan)
 				previousPID = helper
 			}
-			for id, r := range held {
-				if rules[id] != r {
-					delete(held, id)
-				}
-			}
 			owners, e := tcpOwners()
 			ips, ipErr := localAddresses()
 			if e == nil && ipErr == nil {
 				complete = true
+				heldCount := len(held)
+				for id, r := range held {
+					if rules[id] != r.Rule {
+						delete(held, id)
+					}
+				}
 				for id := range plan {
 					if _, exists := rules[id]; !exists {
 						delete(plan, id)
@@ -406,9 +411,9 @@ func watchPorts() {
 					}
 					s.WSL = link.Name
 					move := follow && target != "" && target != r.Dest
-					blocked := holdRecovery(held, s, force)
+					blocked := holdRecovery(held, s, force, time.Now())
 					if blocked {
-						s.Recovery = "服务重启后仍未监听，自动修复已暂停，可手动重试"
+						s.Recovery = "服务级修复退避至 " + time.Unix(held[id].Until, 0).Format("01-02 15:04") + "，可手动修复规则"
 					}
 					stage := plan.step(s, time.Now(), fix && !move && helper > 0 && !blocked, force)
 					if stage == restartHelper {
@@ -451,6 +456,9 @@ func watchPorts() {
 									}
 									s, owners = recheckRule(desired, helper, ips, owners, force && !auto && !move)
 									s.WSL = link.Name
+									if s.Listening {
+										delete(held, id)
+									}
 									if s.Status != "未监听" {
 										delete(plan, id)
 									}
@@ -465,6 +473,9 @@ func watchPorts() {
 						}
 					}
 					next[id] = s
+				}
+				if heldCount != len(held) && saveClearedRetries(held) != nil {
+					record("端口转发", "无法保存退避状态，重启后将重新复核", true)
 				}
 				if changed {
 					b, _ = json.Marshal(links)
@@ -509,17 +520,13 @@ func watchPorts() {
 							next[id] = s
 						}
 					}
-					restarted, reason := attemptHelper(rules, candidates, helper)
+					restarted, reason := attemptHelper(rules, candidates, helper, held)
 					for id := range candidates {
 						s := next[id]
 						s.Recovery = reason
 						next[id] = s
 					}
 					if restarted {
-						// 同一次故障最多重启一次。观察到监听恢复、配置更换或手动重试后解除。
-						for id, r := range candidates {
-							held[id] = r
-						}
 						verify = next
 						clear(plan)
 					}

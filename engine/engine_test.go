@@ -346,11 +346,11 @@ func TestFailoverStopsOnVerifiedInternet(t *testing.T) {
 	os.Mkdir("data", 0700)
 	plan := []wlanTarget{{Name: "not saved anymore"}, {Name: "connected but offline"}, {Name: "online"}, {Name: "unused"}}
 	calls, waited := 0, 0
-	runWiFiPlan(plan, func() bool { return true }, func() bool { return calls == 3 && waited >= 6 }, func(t wlanTarget) bool { calls++; return calls > 1 }, func(t wlanTarget) string { return t.Name }, func() { waited++ })
+	runWiFiPlan(plan, func() bool { return true }, func() bool { return calls == 3 && waited >= 6 }, func(t wlanTarget) bool { calls++; return calls > 1 }, func(t wlanTarget) string { return t.Name }, func() { waited++ }, func(wlanTarget) bool { return true })
 	if calls != 3 || waited != 6 {
 		t.Fatal(calls, waited)
 	}
-	runWiFiPlan(plan, func() bool { return false }, func() bool { return false }, func(t wlanTarget) bool { calls++; return true }, nil, nil)
+	runWiFiPlan(plan, func() bool { return false }, func() bool { return false }, func(t wlanTarget) bool { calls++; return true }, nil, nil, func(wlanTarget) bool { return true })
 	if calls != 3 {
 		t.Fatal("pause must stop switching")
 	}

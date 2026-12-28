@@ -58,6 +58,13 @@ func recoverWiFi(c Config, age int64, reset, path bool) {
 		return
 	}
 	ensureWireless()
+	// 重置网卡会清除当前关联，必须在操作前记下原配置和网卡。
+	var before *wlanTarget
+	if h := openWLAN(); h != 0 {
+		info, profiles := savedProfiles(h)
+		before = originalProfile(info, profiles)
+		closeWLAN(h)
+	}
 	mode := wifiStage(age, reset)
 	if mode != "connect" && wifiPermitted(c.Rev, path) {
 		out, err := networkCommand(mode, adapter{}, 0)
@@ -78,5 +85,5 @@ func recoverWiFi(c Config, age int64, reset, path bool) {
 			record("网络", action+"后仍未联网", true)
 		}
 	}
-	trySaved(c, path, online, func() { attempted = true; markWiFiAttempt(path, "connect", policyNow()) })
+	trySaved(c, path, before, attempted, online, func() { attempted = true; markWiFiAttempt(path, "connect", policyNow()) })
 }

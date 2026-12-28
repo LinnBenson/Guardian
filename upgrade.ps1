@@ -50,6 +50,25 @@ function Copy-GuardianFile($from,$to){
  if((Get-FileHash -LiteralPath $from).Hash -ne (Get-FileHash -LiteralPath $to).Hash){throw 'CHECK file integrity'}
 }
 
+# 回滚也采用同目录替换，逐个处理，避免界面文件被占用时跳过引擎和配置。
+function Restore-GuardianUpdate($dir,$backup,$saved){
+ $remaining=@($saved)
+ for($i=0;$i -lt 3 -and $remaining.Count;$i++){
+  $failed=@()
+  foreach($name in $remaining){
+   try{
+    $dest=Join-Path $dir $name
+    $copy=Join-Path $backup $name
+    if([IO.File]::Exists($dest)){Assert-GuardianPath $dest}
+    Install-GuardianFile $copy $dest ($copy+'.rollback')
+   }catch{$failed+=$name}
+  }
+  $remaining=$failed
+  if($remaining.Count -and $i -lt 2){Start-Sleep -Milliseconds 500}
+ }
+ return $remaining
+}
+
 function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
  if($service.PathName -notmatch '^"?([A-Za-z]:\\[^"]+\\Guardian\.Engine\.exe)"?$'){throw 'CHECK service path'}
  $bin=[IO.Path]::GetFullPath($Matches[1])
@@ -103,21 +122,29 @@ function Update-Guardian($service,$source,[switch]$AllowRemoteUpgrade){
     $saved+=$name
    }
   }
-  Set-GuardianSlot $dir $next
   $changed=$true
   foreach($name in $files){
    Install-GuardianFile "$dataDir\release-$next\$name" "$dir\$name" "$backup\$name.replaced"
   }
   Start-Service -Name GuardianFRP
   Wait-GuardianReady $bin $before
+  # 健康检查通过才切换恢复副本，中断时保留原有已验证版本。
+  Set-GuardianSlot $dir $next
  } catch {
   $failure=$_
   if($stopped){
    $safe=$false
    if($changed){
-    Set-GuardianSlot $dir $previous
     Stop-Service -Name GuardianFRP
-    foreach($name in $saved){Copy-GuardianFile "$backup\$name" "$dir\$name"}
+    $remaining=@(Restore-GuardianUpdate $dir $backup $saved)
+    if($remaining.Count){
+     Note ("ROLLBACK pending "+($remaining -join ', '))
+     if(!@($remaining|Where-Object {$_ -in 'Guardian.Engine.exe','frpc.exe' -or $_.StartsWith('data\')}).Count){
+      Start-Service -Name GuardianFRP
+      Wait-GuardianReady $bin $before
+     }
+     throw "CHECK rollback incomplete, backup retained $backup"
+    }
    }
    Start-Service -Name GuardianFRP
    Wait-GuardianReady $bin $before

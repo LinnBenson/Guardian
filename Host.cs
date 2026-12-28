@@ -7,9 +7,9 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 [assembly: System.Reflection.AssemblyProduct("Guardian")]
 [assembly: System.Reflection.AssemblyTitle("Guardian")]
-[assembly: System.Reflection.AssemblyVersion("1.1.4.0")]
-[assembly: System.Reflection.AssemblyFileVersion("1.1.4.0")]
-[assembly: System.Reflection.AssemblyInformationalVersion("1.1.4")]
+[assembly: System.Reflection.AssemblyVersion("1.1.5.0")]
+[assembly: System.Reflection.AssemblyFileVersion("1.1.5.0")]
+[assembly: System.Reflection.AssemblyInformationalVersion("1.1.5")]
 class Guardian : Form {
  [DllImport("user32.dll")] static extern bool ReleaseCapture();
  [DllImport("user32.dll")] static extern IntPtr SendMessage(IntPtr h,int msg,IntPtr a,IntPtr b);

@@ -203,7 +203,15 @@ func wifiPermitted(rev int64, path bool) bool {
 	lock.Unlock()
 	return ok && !remoteSession()
 }
-func trySaved(c Config, path bool, online func() bool, accepted func()) {
+func originalProfile(info wifiInfo, profiles []wlanTarget) *wlanTarget {
+	for _, t := range profiles {
+		if t.Name == info.Current && t.ID == info.currentID {
+			return &t
+		}
+	}
+	return nil
+}
+func trySaved(c Config, path bool, before *wlanTarget, reset bool, online func() bool, accepted func()) {
 
 	if !wifiPermitted(c.Rev, path) || online() {
 		return
@@ -229,12 +237,9 @@ func trySaved(c Config, path bool, online func() bool, accepted func()) {
 	plan := eligibleProfiles(ordered, wifiHistory, time.Now().Unix(), info.Current)
 	lock.Unlock()
 	// 已关联不代表能上网。先试其他热点，全部失败时最后重连原热点。
-	var original *wlanTarget
-	for _, t := range ordered {
-		if t.Name == info.Current && t.ID == info.currentID {
-			original = &t
-			break
-		}
+	original := originalProfile(info, targets)
+	if original == nil && info.Current == "" && reset {
+		original = before
 	}
 	if path {
 		// 线路试探只切原网卡，避免把同名热点的配置恢复到另一张网卡上。
@@ -252,34 +257,43 @@ func trySaved(c Config, path bool, online func() bool, accepted func()) {
 	if !path && original != nil && retryOriginal {
 		plan = append(plan, *original)
 	}
-	if len(plan) == 0 {
+	if len(plan) == 0 && (!reset || original == nil) {
 		record("网络", "候选网络不可用或正在冷却，稍后重试", true)
 		return
 	}
 	permitted := func() bool { return wifiPermitted(c.Rev, path) }
 	current := func(t wlanTarget) string { return currentProfile(h, &t.ID) }
 	wait := func() { time.Sleep(3 * time.Second); signal() }
-	switched := false
+	switched := reset && info.Current == ""
 	connect := func(t wlanTarget) bool {
 		if !connectProfile(h, t) {
 			return false
 		}
-		switched = true
+		if original != nil && t.ID == original.ID {
+			switched = true
+		}
 		accepted()
 		return true
 	}
-	runWiFiPlan(plan, permitted, online, connect, current, wait)
-	if path && switched && !online() && permitted() {
-		restoreOriginal(*original, permitted, current, func(t wlanTarget) bool { return connectProfile(h, t) }, wait)
+	bound := func(t wlanTarget) bool { return internetOn(manualInterface(t.ID)) }
+	if runWiFiPlan(plan, permitted, online, connect, current, wait, bound) {
+		return
+	}
+	if original != nil && switched && !online() && permitted() {
+		if restoreOriginal(*original, permitted, current, func(t wlanTarget) bool { return connectProfile(h, t) }, wait) {
+			if bound(*original) && current(*original) == original.Name {
+				record("网络", "已返回原 Wi-Fi 并验证公网连接", false)
+			} else {
+				record("网络", "已返回原 Wi-Fi，联网待确认", true)
+			}
+		}
 	}
 }
 
 // 回退与新一轮候选选择分开处理，不受候选冷却影响。每次动作前保留会话和维护保护。
 func restoreOriginal(original wlanTarget, permitted func() bool, current func(wlanTarget) string, connect func(wlanTarget) bool, wait func()) bool {
 	for range 2 {
-		if current(original) == original.Name {
-			return true
-		}
+		// 即使仍显示原热点也重新发起请求，覆盖排队中的切换。
 		if !permitted() {
 			return false
 		}
@@ -290,8 +304,10 @@ func restoreOriginal(original wlanTarget, permitted func() bool, current func(wl
 		for range 5 {
 			wait()
 			if current(original) == original.Name {
-				record("网络", "备用线路未恢复 FRP，已返回原网络", true)
-				return true
+				wait()
+				if current(original) == original.Name {
+					return true
+				}
 			}
 			if !permitted() {
 				return false
@@ -302,14 +318,15 @@ func restoreOriginal(original wlanTarget, permitted func() bool, current func(wl
 	return false
 }
 
-func runWiFiPlan(plan []wlanTarget, permitted, online func() bool, connect func(wlanTarget) bool, current func(wlanTarget) string, wait func()) {
+// 返回 true 表示网络已恢复或保护条件生效，调用方不可因下一次瞬时探测失败再发起回退。
+func runWiFiPlan(plan []wlanTarget, permitted, online func() bool, connect func(wlanTarget) bool, current func(wlanTarget) string, wait func(), bound func(wlanTarget) bool) bool {
 	for _, t := range plan {
 		if !permitted() || online() {
-			return
+			return true
 		}
 		// 探测可能耗时数秒，发出连接请求前再次检查维护、会话及配置变动。
 		if !permitted() {
-			return
+			return true
 		}
 		if !connect(t) {
 			rememberProfile(t.Name, false)
@@ -319,27 +336,25 @@ func runWiFiPlan(plan []wlanTarget, permitted, online func() bool, connect func(
 		record("网络", fmt.Sprintf("正在尝试连接 Wi-Fi · %s", t.Name), false)
 		for range 5 {
 			wait()
-			if !permitted() {
-				if current(t) == t.Name && online() {
-					rememberProfile(t.Name, true)
-				}
-				return
-			}
+			// 其他出口恢复时停止切换，但只有目标网卡前后关联一致并通过直连验证才记成功。
 			if online() {
-				name := current(t)
-				if name == t.Name {
-					rememberProfile(name, true)
-				}
-				if name == "" {
-					record("网络", "连接检测通过，停止切换 Wi-Fi", false)
+				if current(t) == t.Name && bound(t) && current(t) == t.Name {
+					rememberProfile(t.Name, true)
+					record("网络", "目标 Wi-Fi 已验证 · "+t.Name, false)
 				} else {
-					record("网络", "连接检测通过 · "+name, false)
+					record("网络", "整体连接已恢复，目标 Wi-Fi 尚未验证", false)
 				}
-				return
+				return true
+			}
+			if !permitted() {
+				return true
 			}
 		}
 		rememberProfile(t.Name, false)
 		record("网络", "联网复检未通过 · "+t.Name, true)
 	}
-	record("网络", "本轮候选网络均未通过恢复检查，稍后重试", true)
+	if len(plan) > 0 {
+		record("网络", "本轮候选网络均未通过恢复检查，稍后重试", true)
+	}
+	return false
 }

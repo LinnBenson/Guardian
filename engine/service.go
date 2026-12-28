@@ -110,7 +110,11 @@ func snapshot() map[string]any {
 	}
 	logLock.Lock()
 	defer logLock.Unlock()
-	return map[string]any{"ports": reports, "config": c, "states": m, "logs": logs, "health": health, "failures": bindErrors, "telegram": cfg.Bot != "", "heartbeat": cfg.Pulse != "", "maintenance": cfg.Until, "uplink": uplink, "manualWifi": manual, "wifiHistory": wifiHistory, "wireless": wireless, "switching": wlanActive.Load(), "mirror": mirrorOK, "diagnosis": diagnosis}
+	active := map[int]int{}
+	for port, l := range listeners {
+		active[port] = len(l.slots)
+	}
+	return map[string]any{"activeForwards": active, "ports": reports, "config": c, "states": m, "logs": logs, "health": health, "failures": bindErrors, "telegram": cfg.Bot != "", "heartbeat": cfg.Pulse != "", "maintenance": cfg.Until, "uplink": uplink, "manualWifi": manual, "wifiHistory": wifiHistory, "wireless": wireless, "switching": wlanActive.Load(), "mirror": mirrorOK, "diagnosis": diagnosis}
 }
 
 var trigger = make(chan struct{}, 1)

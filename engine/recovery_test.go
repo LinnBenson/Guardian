@@ -51,7 +51,7 @@ func TestAssociatedWithoutInternet(t *testing.T) {
 		t.Fatal(order)
 	}
 	calls, wait := 0, 0
-	runWiFiPlan(order, func() bool { return true }, func() bool { return wait >= 4 }, func(wlanTarget) bool { calls++; return true }, func(wlanTarget) string { return "备用" }, func() { wait++ })
+	runWiFiPlan(order, func() bool { return true }, func() bool { return wait >= 4 }, func(wlanTarget) bool { calls++; return true }, func(wlanTarget) string { return "备用" }, func() { wait++ }, func(wlanTarget) bool { return true })
 	if calls != 1 || wait != 4 || wifiHistory["备用"].Success != 1 {
 		t.Fatal(calls, wait)
 	}

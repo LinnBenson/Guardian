@@ -7,6 +7,7 @@ import (
 	"maps"
 	"net"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -61,17 +62,35 @@ func (p portPlan) advance(r proxyRule, stage repairStage, ok bool, now time.Time
 	}
 	p[r.key()] = ruleRecovery{r, next, now.Add(delay)}
 }
-func holdRecovery(held map[string]proxyRule, s proxyReport, manual bool) bool {
+
+type helperRetry struct {
+	Rule  proxyRule
+	Level int
+	Until int64
+}
+type helperRetries map[string]helperRetry
+
+func (held helperRetries) deferRules(candidates map[string]proxyRule, now time.Time) {
+	for id, r := range candidates {
+		level := 1
+		if old := held[id]; old.Rule == r && old.Level > 0 && old.Level <= 4 {
+			level = min(4, old.Level+1)
+		}
+		delay := []time.Duration{30 * time.Minute, time.Hour, 3 * time.Hour, 6 * time.Hour}[level-1]
+		held[id] = helperRetry{r, level, now.Add(delay).Unix()}
+	}
+}
+func holdRecovery(held helperRetries, s proxyReport, manual bool, now time.Time) bool {
 	id := s.key()
-	r, ok := held[id]
+	a, ok := held[id]
 	if !ok {
 		return false
 	}
-	if manual || s.Listening || s.proxyRule != r {
+	if s.Listening || s.proxyRule != a.Rule {
 		delete(held, id)
 		return false
 	}
-	return s.Status == "未监听"
+	return !manual && s.Status == "未监听" && now.Unix() < a.Until
 }
 func allProxyRules() (map[string]proxyRule, error) {
 	rules := map[string]proxyRule{}
@@ -148,24 +167,56 @@ func activeProxyTCP(output string, rules map[string]proxyRule, helper int) bool 
 const helperBackup = "data/portproxy-before-restart.json"
 
 type helperSnapshot struct {
-	At    int64
-	Rules map[string]proxyRule
+	At       int64
+	Rules    map[string]proxyRule
+	Attempts []int64
+	Retries  helperRetries
 }
 
-func helperCooldown(now time.Time) bool {
+// 保留旧版时间戳，升级和重启不能清空滚动窗口。
+func readHelperSnapshot(now time.Time) (helperSnapshot, error) {
+	var snap helperSnapshot
 	b, e := os.ReadFile(helperBackup)
 	if os.IsNotExist(e) {
-		return false
+		return snap, nil
 	}
-	var snap helperSnapshot
 	if e != nil || json.Unmarshal(b, &snap) != nil || snap.At <= 0 || len(snap.Rules) == 0 {
-		return true
+		return helperSnapshot{}, errors.New("无法读取 IP Helper 备份")
 	}
-	return now.Sub(time.Unix(snap.At, 0)) < 30*time.Minute
+	if len(snap.Attempts) == 0 {
+		snap.Attempts = []int64{snap.At}
+	}
+	snap.Attempts = slices.DeleteFunc(snap.Attempts, func(at int64) bool { return at <= now.Unix()-86400 })
+	return snap, nil
 }
-func backupHelper(rules map[string]proxyRule, now time.Time) error {
-	// netsh dump 会省略部分 listenaddress，必须保存四种模式的完整结构。
-	b, e := json.Marshal(helperSnapshot{now.Unix(), rules})
+
+// 监听恢复后同步清除旧故障，保留完整规则备份和全局频率限制。
+func saveClearedRetries(held helperRetries) error {
+	snap, e := readHelperSnapshot(time.Now())
+	if e != nil || snap.At == 0 {
+		return e
+	}
+	snap.Retries = held
+	b, e := json.Marshal(snap)
+	if e != nil {
+		return e
+	}
+	return atomic(helperBackup, b)
+}
+func helperCooldown(now time.Time) bool {
+	snap, e := readHelperSnapshot(now)
+	return e != nil || len(snap.Attempts) >= 6 || snap.At > 0 && now.Unix()-snap.At < 1800
+}
+func backupHelper(rules map[string]proxyRule, now time.Time, held helperRetries) error {
+	snap, e := readHelperSnapshot(now)
+	if e != nil {
+		return e
+	}
+	snap.At = now.Unix()
+	snap.Rules = rules
+	snap.Retries = held
+	snap.Attempts = append(snap.Attempts, snap.At)
+	b, e := json.Marshal(snap)
 	if e != nil {
 		return e
 	}
@@ -174,7 +225,7 @@ func backupHelper(rules map[string]proxyRule, now time.Time) error {
 	}
 	b, e = os.ReadFile(helperBackup)
 	var check helperSnapshot
-	if e != nil || json.Unmarshal(b, &check) != nil || check.At != now.Unix() || !maps.Equal(rules, check.Rules) {
+	if e != nil || json.Unmarshal(b, &check) != nil || check.At != now.Unix() || !maps.Equal(rules, check.Rules) || !slices.Equal(snap.Attempts, check.Attempts) || !maps.Equal(held, check.Retries) {
 		return errors.New("规则备份回读失败")
 	}
 	return nil
@@ -242,7 +293,7 @@ func helperFailure(reason string) {
 	notify(c, 13, msg)
 }
 
-func attemptHelper(rules, candidates map[string]proxyRule, pid int) (bool, string) {
+func attemptHelper(rules, candidates map[string]proxyRule, pid int, held helperRetries) (bool, string) {
 	if len(candidates) == 0 || pid <= 0 {
 		return false, ""
 	}
@@ -294,9 +345,13 @@ func attemptHelper(rules, candidates map[string]proxyRule, pid int) (bool, strin
 	if !helperPermitted() {
 		return false, "等待解除保护"
 	}
-	if e = backupHelper(fresh, time.Now()); e != nil {
+	now := time.Now()
+	pending := maps.Clone(held)
+	pending.deferRules(candidates, now)
+	if e = backupHelper(fresh, now, pending); e != nil {
 		return false, "无法保存规则备份，已取消重启"
 	}
+	maps.Copy(held, pending)
 	record("端口转发", "规则重新应用、重建后仍未监听，已备份全部规则，尝试重启 IP Helper", true)
 	if e = cycleHelper(s, pid, func() { time.Sleep(250 * time.Millisecond) }); e != nil {
 		helperFailure(e.Error())

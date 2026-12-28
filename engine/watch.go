@@ -95,6 +95,10 @@ func verifyService(s *mgr.Service) error {
 	}
 	return errors.New("恢复后服务未响应")
 }
+func stopRejected(err error) bool {
+	// 超时不代表未执行，保留冷却并继续用服务状态确认。
+	return err != nil && !errors.Is(err, windows.ERROR_SERVICE_REQUEST_TIMEOUT)
+}
 func supervise() (err error) {
 	if e := load(); e != nil {
 		return e
@@ -173,9 +177,6 @@ func supervise() (err error) {
 		os.Remove(miss)
 		return nil
 	}
-	if atomic("data/rescue", []byte("recovery")) != nil {
-		return errors.New("不能记录恢复状态")
-	}
 	pid := latest.ProcessId
 	if pid == 0 {
 		return errors.New("未识别服务进程")
@@ -202,12 +203,37 @@ func supervise() (err error) {
 	if err != nil {
 		return err
 	}
-	go func() { defer control.Close(); control.Control(svc.Stop) }()
+	// 所有准备完成后才预留冷却。明确拒绝停止请求时释放预留。
+	latest, e = s.Query()
+	if e != nil || latest.ProcessId != pid || latest.State != svc.Running || upgrading() || remoteSession() {
+		control.Close()
+		return errors.New("恢复前服务或保护状态已变化")
+	}
+	if atomic("data/rescue", []byte("recovery")) != nil {
+		control.Close()
+		return errors.New("不能记录恢复状态")
+	}
+	reserved := true
+	stopped := make(chan error, 1)
+	go func() { defer control.Close(); _, err := control.Control(svc.Stop); stopped <- err }()
 	for i := 0; i < 25; i++ {
 		time.Sleep(time.Second)
 		st, e = s.Query()
 		if e != nil {
 			return e
+		}
+		if st.State == svc.Running && st.ProcessId == pid {
+			select {
+			case stopErr := <-stopped:
+				if stopRejected(stopErr) {
+					if e = os.Remove("data/rescue"); e != nil {
+						return fmt.Errorf("停止失败且无法清除恢复记录：%w", e)
+					}
+					// 拒绝停止不等于服务健康，保留原有超时复检与升级恢复路径。
+					reserved = false
+				}
+			default:
+			}
 		}
 		if st.State == svc.Stopped {
 			if e = s.Start(); e != nil {
@@ -236,7 +262,13 @@ func supervise() (err error) {
 	if !sameHungService(pid, st) || remoteSession() {
 		return errors.New("服务状态已改变")
 	}
+	if !reserved && atomic("data/rescue", []byte("recovery")) != nil {
+		return errors.New("不能记录升级恢复状态")
+	}
 	if e = windows.TerminateProcess(proc, 1); e != nil {
+		if !reserved {
+			os.Remove("data/rescue")
+		}
 		return e
 	}
 	for i := 0; i < 12; i++ {

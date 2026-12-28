@@ -75,7 +75,7 @@ func TestHelperSnapshot(t *testing.T) {
 	if helperCooldown(now) {
 		t.Fatal("unexpected cooldown")
 	}
-	if err := backupHelper(rules, now); err != nil {
+	if err := backupHelper(rules, now, nil); err != nil {
 		t.Fatal(err)
 	}
 	if !helperCooldown(now.Add(29*time.Minute)) || helperCooldown(now.Add(30*time.Minute)) {
@@ -135,26 +135,28 @@ func TestRecoveryVerification(t *testing.T) {
 func TestRecoveryHold(t *testing.T) {
 	r := proxyRule{"v4tov4", "127.0.0.1", "10.0.0.2", 80, 80}
 	s := proxyReport{proxyRule: r, Status: "未监听"}
-	held := map[string]proxyRule{r.key(): r}
+	now := time.Now()
+	held := helperRetries{}
+	held.deferRules(map[string]proxyRule{r.key(): r}, now)
 	for range 1000 {
-		if !holdRecovery(held, s, false) {
+		if !holdRecovery(held, s, false, now) {
 			t.Fatal("repeated recovery")
 		}
 	}
-	if holdRecovery(held, s, true) || len(held) != 0 {
+	if holdRecovery(held, s, true, now) || len(held) != 1 {
 		t.Fatal("manual retry blocked")
 	}
-	held[r.key()] = r
+	held.deferRules(map[string]proxyRule{r.key(): r}, now)
 	s.Listening = true
 	s.Status = "目标离线"
-	if holdRecovery(held, s, false) || len(held) != 0 {
+	if holdRecovery(held, s, false, now) || len(held) != 0 {
 		t.Fatal("recovered listener still blocked")
 	}
-	held[r.key()] = r
+	held.deferRules(map[string]proxyRule{r.key(): r}, now)
 	s.Listening = false
 	s.Status = "未监听"
 	s.Dest = "10.0.0.3"
-	if holdRecovery(held, s, false) || len(held) != 0 {
+	if holdRecovery(held, s, false, now) || len(held) != 0 {
 		t.Fatal("new rule blocked")
 	}
 }

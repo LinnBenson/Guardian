@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -32,15 +33,28 @@ func pauseRecovery() bool {
 var binaryPath string
 var workers = map[string]*Worker{}
 
+// 按节点名和服务端地址同时隔离，改名也不能与旧进程并行注册。
+var retiring = map[*Worker]string{}
+
+func pendingExit(name, endpoint string) bool {
+	for w, k := range retiring {
+		if name == k || endpoint == w.endpoint {
+			return true
+		}
+	}
+	return false
+}
+
 type Worker struct {
-	cancel  context.CancelFunc
-	done    chan struct{}
-	key     string
-	mu      sync.Mutex
-	pid     int
-	logged  bool
-	reg     map[string]bool
-	problem string
+	cancel   context.CancelFunc
+	done     chan struct{}
+	key      string
+	endpoint string
+	mu       sync.Mutex
+	pid      int
+	logged   bool
+	reg      map[string]bool
+	problem  string
 }
 type State struct {
 	PID        int
@@ -108,7 +122,7 @@ func (w *Worker) line(n Node, v string) {
 }
 func (w *Worker) run(ctx context.Context, n Node) {
 	defer close(w.done)
-	p := fmt.Sprintf("data/node-%s-%d.json", n.IP, n.Port)
+	p := "data/node-" + rand.Text() + ".json"
 	defer os.Remove(p)
 	retrying := false
 	delay := 3 * time.Second
@@ -141,6 +155,8 @@ func (w *Worker) run(ctx context.Context, n Node) {
 					}
 				}()
 			}
+			// 子进程的输出句柄可能仍被持有，取消时主动解除读取阻塞，让 Wait 确认退出。
+			stopRead := context.AfterFunc(ctx, func() { reader.Close() })
 			scan := bufio.NewScanner(reader)
 			for scan.Scan() {
 				w.line(n, scan.Text())
@@ -148,6 +164,7 @@ func (w *Worker) run(ctx context.Context, n Node) {
 			if scan.Err() != nil {
 				io.Copy(io.Discard, reader)
 			}
+			stopRead()
 			cmd.Wait()
 		}
 		w.mu.Lock()
@@ -193,6 +210,17 @@ func stopWorker(k string) {
 		select {
 		case <-w.done:
 		case <-time.After(4 * time.Second):
+			retiring[w] = k
+			record(k, "等待旧进程退出后再启动", true)
+			go func() {
+				<-w.done
+				lock.Lock()
+				defer lock.Unlock()
+				delete(retiring, w)
+				if !exiting {
+					reconcile()
+				}
+			}()
 		}
 		delete(workers, k)
 		delete(failures, k)
@@ -217,9 +245,10 @@ func reconcile() {
 		}
 	}
 	for k, n := range needed {
-		if workers[k] == nil {
+		endpoint := addr(n.IP, n.Port)
+		if workers[k] == nil && !pendingExit(k, endpoint) {
 			ctx, cancel := context.WithCancel(context.Background())
-			w := &Worker{cancel: cancel, done: make(chan struct{}), key: string(n.config())}
+			w := &Worker{endpoint: endpoint, cancel: cancel, done: make(chan struct{}), key: string(n.config())}
 			workers[k] = w
 			go w.run(ctx, n)
 		}
@@ -251,6 +280,31 @@ type listener struct {
 var listeners = map[int]*listener{}
 var bindErrors = map[int]string{}
 
+// 不设空闲截止时间。仅在对端失联或传输报错时主动关闭双向连接。
+func relayTCP(ctx context.Context, a, b *net.TCPConn) {
+	closeBoth := func() { a.Close(); b.Close() }
+	defer closeBoth()
+	stop := context.AfterFunc(ctx, closeBoth)
+	defer stop()
+	for _, c := range []*net.TCPConn{a, b} {
+		if c.SetKeepAliveConfig(net.KeepAliveConfig{Enable: true, Idle: 60 * time.Second, Interval: 10 * time.Second, Count: 5}) != nil {
+			c.SetKeepAlive(true)
+		}
+	}
+	copyHalf := func(dst, src *net.TCPConn) {
+		if _, err := io.Copy(dst, src); err != nil || dst.CloseWrite() != nil {
+			closeBoth()
+		}
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); copyHalf(b, a) }()
+	copyHalf(a, b)
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+	case <-ctx.Done():
+	}
+}
 func (l *listener) serve() {
 	for {
 		a, e := l.l.Accept()
@@ -275,21 +329,12 @@ func (l *listener) serve() {
 		}
 		go func() {
 			defer func() { a.Close(); <-l.slots }()
-			b, e := net.DialTimeout("tcp4", addr(l.f.Dest, l.f.To), 5*time.Second)
+			dial := net.Dialer{Timeout: 5 * time.Second}
+			b, e := dial.DialContext(l.ctx, "tcp4", addr(l.f.Dest, l.f.To))
 			if e != nil {
 				return
 			}
-			defer b.Close()
-			stop := context.AfterFunc(l.ctx, func() { a.Close(); b.Close() })
-			defer stop()
-			done := make(chan struct{})
-			go func() { io.Copy(b, a); b.(*net.TCPConn).CloseWrite(); close(done) }()
-			io.Copy(a, b)
-			a.(*net.TCPConn).CloseWrite()
-			select {
-			case <-done:
-			case <-time.After(30 * time.Second):
-			}
+			relayTCP(l.ctx, a.(*net.TCPConn), b.(*net.TCPConn))
 		}()
 	}
 }
